@@ -10,7 +10,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.52"
+#property version   "1.53"
 #property description "Session Highs & Lows by Enrique Briceno"
 #property strict
 #property indicator_chart_window
@@ -275,52 +275,6 @@ void DrawLine(string suffix,datetime startTime,datetime endTime,
                    description+" " +DoubleToString(price,_Digits));
   }
 
-// Rightmost visible chart time, with a small margin inside the price scale.
-datetime VisibleRightTime()
-  {
-   int width=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS);
-   int height=(int)ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
-   if(width<=12 || height<=2) return 0;
-   int window=0;
-   datetime time=0;
-   double price=0.0;
-   if(!ChartXYToTimePrice(0,width-8,height/2,window,time,price) || window!=0)
-      return 0;
-   return time;
-  }
-
-// Keep historical labels at their own line ends, and clip visible labels
-// to the right edge when the end of their line is beyond the viewport.
-datetime LabelTime(datetime start,datetime end,datetime right)
-  {
-   if(right>start && right<end) return right;
-   return end;
-  }
-
-void RepositionLabels()
-  {
-   if(!InpShowText || g_prefix=="") return;
-   datetime right=VisibleRightTime();
-   if(right<=0) return;
-   string textPrefix=g_prefix+"TXT_";
-   bool changed=false;
-   int total=ObjectsTotal(0,0,OBJ_TEXT);
-   for(int i=0;i<total;i++)
-     {
-      string name=ObjectName(0,i,0,OBJ_TEXT);
-      if(StringFind(name,textPrefix)!=0) continue;
-      string line=g_prefix+StringSubstr(name,StringLen(textPrefix));
-      if(ObjectFind(0,line)<0) continue;
-      datetime start=(datetime)ObjectGetInteger(0,line,OBJPROP_TIME,0);
-      datetime end=(datetime)ObjectGetInteger(0,line,OBJPROP_TIME,1);
-      datetime at=LabelTime(start,end,right);
-      if((datetime)ObjectGetInteger(0,name,OBJPROP_TIME,0)==at) continue;
-      double price=ObjectGetDouble(0,line,OBJPROP_PRICE,0);
-      if(ObjectMove(0,name,0,at,price)) changed=true;
-     }
-   if(changed) ChartRedraw(0);
-  }
-
 void DrawText(string suffix,datetime time,double price,string caption,color textColor)
   {
    string name=g_prefix+"TXT_"+suffix;
@@ -339,7 +293,7 @@ void DrawText(string suffix,datetime time,double price,string caption,color text
    ObjectSetString(0,name,OBJPROP_FONT,"Arial");
    ObjectSetInteger(0,name,OBJPROP_FONTSIZE,9);
    ObjectSetInteger(0,name,OBJPROP_COLOR,textColor);
-   ObjectSetInteger(0,name,OBJPROP_ANCHOR,ANCHOR_RIGHT_LOWER);
+   ObjectSetInteger(0,name,OBJPROP_ANCHOR,ANCHOR_LEFT_UPPER);
    ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
   }
@@ -564,7 +518,6 @@ void Refresh()
    ClearLevels();
    int drawn[3]={0,0,0};
    string europeLatest="none";
-   datetime rightEdge=VisibleRightTime();
 
    for(int i=0;i<ArraySize(groups);i++)
      {
@@ -584,7 +537,7 @@ void Refresh()
       string highName=LevelName(g.session,true);
       string lowName=LevelName(g.session,false);
       string tag=session+"_"+IntegerToString(g.key)+"_";
-      datetime textAt=LabelTime(g.lineStartServer,g.lineEndServer,rightEdge);
+      datetime textAt=g.lineStartServer;
 
       DrawLine(tag+"HIGH",g.lineStartServer,g.lineEndServer,g.high,
                c,InpHighLineStyle,highName);
@@ -603,9 +556,9 @@ void Refresh()
                   InpBreakoutColor,STYLE_DASH,session+" BUY threshold");
          DrawLine(tag+"SELL",thresholdStart,g.lineEndServer,sell,
                   InpBreakoutColor,STYLE_DASH,session+" SELL threshold");
-         DrawText(tag+"BUY",LabelTime(thresholdStart,g.lineEndServer,rightEdge),buy,
+         DrawText(tag+"BUY",thresholdStart,buy,
                   session+" BUY +1p "+DoubleToString(buy,_Digits),InpBreakoutColor);
-         DrawText(tag+"SELL",LabelTime(thresholdStart,g.lineEndServer,rightEdge),sell,
+         DrawText(tag+"SELL",thresholdStart,sell,
                   session+" SELL -1p "+DoubleToString(sell,_Digits),InpBreakoutColor);
         }
 
@@ -674,13 +627,6 @@ void OnDeinit(const int reason)
 void OnTimer()
   {
    Refresh();
-   RepositionLabels();
-  }
-
-void OnChartEvent(const int id,const long &lparam,const double &dparam,
-                  const string &sparam)
-  {
-   if(id==CHARTEVENT_CHART_CHANGE) RepositionLabels();
   }
 
 int OnCalculate(const int rates_total,const int prev_calculated,
