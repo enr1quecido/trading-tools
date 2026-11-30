@@ -12,7 +12,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.27"
+#property version   "1.29"
 #property description "H1 Volume Levels by Enrique Briceno"
 #property strict
 #property indicator_chart_window
@@ -274,8 +274,10 @@ void CleanLegacyH1Objects()
    int previous=ObjectsDeleteAll(0,"H1VolumeLevels_",0,-1);
    previous+=ObjectsDeleteAll(0,"H1CloseLevels_",0,-1);
    previous+=ObjectsDeleteAll(0,"H1VLevels126_",0,-1);
+   previous+=ObjectsDeleteAll(0,"H1VLevels127_",0,-1);
+   previous+=ObjectsDeleteAll(0,"H1VLevels128_",0,-1);
    if(previous>0)
-      PrintFormat("H1 Volume Levels v1.27: removed %d orphaned legacy objects",previous);
+      PrintFormat("H1 Volume Levels v1.29: removed %d orphaned legacy objects",previous);
   }
 
 bool DrawLevel(int index,datetime closingServerTime,double price,string type)
@@ -311,9 +313,11 @@ bool DrawLevel(int index,datetime closingServerTime,double price,string type)
    return true;
   }
 
-// Attach each caption to its level one minute before BROKER midnight.
-// OBJ_TEXT follows chart time/price when scrolling or zooming.
-// ANCHOR_RIGHT_LOWER keeps all text to the LEFT and ABOVE the line end.
+// Position the text above the level at an actual chart TIME, not a screen
+// pixel. For earlier days use a fixed point just before broker midnight.
+// For the live trading day, use its most recent bar, so the label is visible
+// before midnight arrives. The label follows candles when the chart scrolls.
+// Never depend on iBarShift(lineEnd) here: it can fail for missing history.
 bool PositionPriceLabel(const int index)
   {
    string line=g_levelNames[index];
@@ -330,11 +334,26 @@ bool PositionPriceLabel(const int index)
    datetime lineEnd=(datetime)ObjectGetInteger(0,line,OBJPROP_TIME,1);
    if(lineStart<=0 || lineEnd<=lineStart)return false;
 
-   // The trendline's endpoint is the current BROKER day at 23:59:59.
-   // Place the label one minute before it, independent of viewport position.
-   datetime labelTime=lineEnd-60;
-   if(labelTime<=lineStart)labelTime=lineStart+1;
-   if(labelTime>=lineEnd)return false;
+   // For completed days, anchor the text close to the broker's 00:00
+   // separator. For TODAY, that time is still in the future; anchor beside
+   // the latest real bar instead. No iBarShift() history lookup is needed.
+   datetime brokerNow=TimeTradeServer();
+   if(brokerNow<=0)brokerNow=TimeCurrent();
+   datetime labelTime=lineEnd-300;  // 23:54:59 broker time, fixed historically
+
+   if(DayStart(brokerNow)==DayStart(lineStart))
+     {
+      datetime newestBar=iTime(_Symbol,_Period,0);
+      if(newestBar>=lineStart && newestBar<lineEnd)
+         labelTime=newestBar;
+      else
+         labelTime=brokerNow-60; // Fallback during history loading
+     }
+
+   // A label never precedes its H1 close or leaves this day's line.
+   if(labelTime<=lineStart)labelTime=lineStart+60;
+   if(labelTime>=lineEnd)labelTime=lineEnd-60;
+   if(labelTime<=lineStart)return false;
 
    double levelPrice=ObjectGetDouble(0,line,OBJPROP_PRICE,0);
    bool changed=false;
@@ -428,7 +447,7 @@ int OnInit()
      }
    CleanLegacyH1Objects();
    // Unique prefix for this running instance. OnDeinit deletes ALL its objects.
-   g_instancePrefix="H1VLevels127_"+IntegerToString(ChartID())+"_"+
+   g_instancePrefix="H1VLevels129_"+IntegerToString(ChartID())+"_"+
                     IntegerToString((long)GetTickCount())+"_";
    for(int i=0;i<3;i++)
      {
