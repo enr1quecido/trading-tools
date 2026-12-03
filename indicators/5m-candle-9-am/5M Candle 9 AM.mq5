@@ -10,7 +10,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.01"
+#property version   "1.03"
 #property description "Today's 09:00 Berlin M5 candle directional wick level."
 #property strict
 #property indicator_chart_window
@@ -41,10 +41,11 @@ input string InpLabelText = "9 AM Candle (5M)";
 input color InpTextColor = clrRed;
 input string InpFont = "Arial";
 input int InpFontSize = 9;
-input int InpRightMarginPx = 72;
 
 string g_line="",g_label="";
-datetime g_day=0,g_start=0,g_end=0;
+datetime g_day=0,g_candleOpen=0,g_lineStart=0,g_end=0;
+// Graphical anchors use actual chart bars, not a possibly missing midnight bar.
+datetime g_firstBar=0,g_labelTime=0;
 double g_price=0.0;
 bool g_resolved=false,g_hasLevel=false,g_clockWarning=false;
 datetime g_lastTickRefresh=0;
@@ -168,12 +169,33 @@ void ResetLevel()
    g_resolved=false;
    g_hasLevel=false;
    g_price=0.0;
+   g_firstBar=0;
+   g_labelTime=0;
+  }
+
+// Find the first real bar of the broker day on the displayed timeframe.
+// A CFD may have no 00:00 bar; anchoring to a missing timestamp can
+// position the drawing on the preceding day's chart bars.
+bool ResolveDrawingAnchors()
+  {
+   if(g_firstBar>0 && g_labelTime>0) return true;
+   MqlRates dayBars[];
+   ArraySetAsSeries(dayBars,false);
+   int copied=CopyRates(_Symbol,_Period,g_lineStart,g_candleOpen,dayBars);
+   if(copied<1 || dayBars[0].time<g_lineStart ||
+      dayBars[0].time>g_candleOpen)
+      return false; // Retry when the chart history is available.
+
+   g_firstBar=dayBars[0].time;
+   // One real chart bar of padding puts the label inside the day.
+   g_labelTime=(copied>=2)?dayBars[1].time:g_firstBar;
+   return true;
   }
 
 bool DrawLine()
   {
    if(ObjectFind(0,g_line)>=0) return true;
-   if(!ObjectCreate(0,g_line,OBJ_TREND,0,g_start,g_price,g_end,g_price))
+   if(!ObjectCreate(0,g_line,OBJ_TREND,0,g_firstBar,g_price,g_end,g_price))
       return false;
    ObjectSetInteger(0,g_line,OBJPROP_RAY_LEFT,false);
    ObjectSetInteger(0,g_line,OBJPROP_RAY_RIGHT,false);
@@ -188,65 +210,31 @@ bool DrawLine()
    return true;
   }
 
-// X is fixed to the chart's right edge. Y follows the level price.
-// This mirrors the screen-anchored label in H1 Volume Levels.
+// Match Session Highs & Lows: time/price text with an upper-left anchor.
+// Use a real bar inside the broker day, one bar after the first when
+// available, so the text extends rightward and below the level.
 bool PositionLabel()
   {
    if(!InpShowLabel || InpLabelText=="")
       return ObjectFind(0,g_label)>=0 && ObjectDelete(0,g_label);
 
-   long height=ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
-   long width=ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
-   double minPrice=ChartGetDouble(0,CHART_PRICE_MIN,0);
-   double maxPrice=ChartGetDouble(0,CHART_PRICE_MAX,0);
-   if(height<=20 || width<=20 || maxPrice<=minPrice ||
-      g_price<minPrice || g_price>maxPrice)
-      return ObjectFind(0,g_label)>=0 && ObjectDelete(0,g_label);
-
-   int y=(int)MathRound((maxPrice-g_price)/(maxPrice-minPrice)*height);
-   // Use an on-chart time to obtain MT5's actual price-to-pixel mapping.
-   // Fall back to the linear price scale if it is temporarily unavailable.
-   int x=0,exactY=0;
-   int visibleShift=(int)ChartGetInteger(0,CHART_FIRST_VISIBLE_BAR,0);
-   datetime visibleTime=iTime(_Symbol,_Period,visibleShift);
-   if(visibleTime>0 && ChartTimePriceToXY(0,0,visibleTime,g_price,x,exactY))
-      y=exactY;
-
-   // Always position the label below the line to avoid overlap with
-   // other indicators' labels above the level.
-   int fontHeight=(int)MathCeil(InpFontSize*1.7)+4;
-   int anchor=ANCHOR_RIGHT_UPPER;
-   int labelY=y+3;
-   if(labelY<0 || labelY>=height || labelY+fontHeight>height)
-      return ObjectFind(0,g_label)>=0 && ObjectDelete(0,g_label);
-
-   // Reduce the margin in narrow tiled chart windows.
-   int margin=(int)MathMin(InpRightMarginPx,MathMax(4.0,width*0.25));
-   bool created=false;
-   if(ObjectFind(0,g_label)<0)
+   if(ObjectFind(0,g_label)>=0)
      {
-      if(!ObjectCreate(0,g_label,OBJ_LABEL,0,0,0)) return false;
-      ObjectSetInteger(0,g_label,OBJPROP_CORNER,CORNER_RIGHT_UPPER);
-      ObjectSetString(0,g_label,OBJPROP_TEXT,InpLabelText);
-      ObjectSetString(0,g_label,OBJPROP_FONT,InpFont);
-      ObjectSetInteger(0,g_label,OBJPROP_FONTSIZE,InpFontSize);
-      ObjectSetInteger(0,g_label,OBJPROP_COLOR,InpTextColor);
-      ObjectSetInteger(0,g_label,OBJPROP_BACK,false);
-      ObjectSetInteger(0,g_label,OBJPROP_SELECTABLE,false);
-      ObjectSetInteger(0,g_label,OBJPROP_HIDDEN,true);
-      ObjectSetString(0,g_label,OBJPROP_TOOLTIP,"\n");
-      created=true;
+      if(ObjectGetInteger(0,g_label,OBJPROP_TIME,0)!=(long)g_labelTime)
+         return ObjectMove(0,g_label,0,g_labelTime,g_price);
+      return false;
      }
-   if(created || ObjectGetInteger(0,g_label,OBJPROP_XDISTANCE)!=margin ||
-      ObjectGetInteger(0,g_label,OBJPROP_YDISTANCE)!=labelY ||
-      ObjectGetInteger(0,g_label,OBJPROP_ANCHOR)!=anchor)
-     {
-      ObjectSetInteger(0,g_label,OBJPROP_ANCHOR,anchor);
-      ObjectSetInteger(0,g_label,OBJPROP_XDISTANCE,margin);
-      ObjectSetInteger(0,g_label,OBJPROP_YDISTANCE,labelY);
-      return true;
-     }
-   return false;
+   if(!ObjectCreate(0,g_label,OBJ_TEXT,0,g_labelTime,g_price)) return false;
+   ObjectSetInteger(0,g_label,OBJPROP_ANCHOR,ANCHOR_LEFT_UPPER);
+   ObjectSetString(0,g_label,OBJPROP_TEXT,InpLabelText);
+   ObjectSetString(0,g_label,OBJPROP_FONT,InpFont);
+   ObjectSetInteger(0,g_label,OBJPROP_FONTSIZE,InpFontSize);
+   ObjectSetInteger(0,g_label,OBJPROP_COLOR,InpTextColor);
+   ObjectSetInteger(0,g_label,OBJPROP_BACK,false);
+   ObjectSetInteger(0,g_label,OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0,g_label,OBJPROP_HIDDEN,true);
+   ObjectSetString(0,g_label,OBJPROP_TOOLTIP,"\n");
+   return true;
   }
 
 void Refresh()
@@ -272,16 +260,20 @@ void Refresh()
    datetime openUTC=BerlinToUTC(today+9*3600);
    datetime nextMidnightUTC=BerlinToUTC(today+86400);
    if(today<=0 || openUTC<=0 || nextMidnightUTC<=0) return;
-   datetime start=UTCToBroker(openUTC,utcNow,offset);
+   datetime candleOpen=UTCToBroker(openUTC,utcNow,offset);
+   // Separate the signal candle from the graphical line's starting time.
+   datetime lineStart=DayStart(candleOpen);
    datetime end=InpEndAt==END_BERLIN_MIDNIGHT?
-                UTCToBroker(nextMidnightUTC,utcNow,offset):DayStart(start)+86400;
-   if(end<=start) return;
+                UTCToBroker(nextMidnightUTC,utcNow,offset):lineStart+86400;
+   if(lineStart<=0 || candleOpen<lineStart || end<=candleOpen) return;
    bool changed=false;
-   if(today!=g_day || start!=g_start || end!=g_end)
+   if(today!=g_day || candleOpen!=g_candleOpen ||
+      lineStart!=g_lineStart || end!=g_end)
      {
       ResetLevel();
       g_day=today;
-      g_start=start;
+      g_candleOpen=candleOpen;
+      g_lineStart=lineStart;
       g_end=end;
       changed=true;
      }
@@ -306,15 +298,15 @@ void Refresh()
    if(!g_resolved)
      {
       MqlRates candle[];
-      int copied=CopyRates(_Symbol,PERIOD_M5,g_start,g_start,candle);
+      int copied=CopyRates(_Symbol,PERIOD_M5,g_candleOpen,g_candleOpen,candle);
       // Do not substitute the closest bar if the exact candle is missing.
-      if(copied!=1 || candle[0].time!=g_start)
+      if(copied!=1 || candle[0].time!=g_candleOpen)
         {
          if(changed) ChartRedraw(0);
          return; // Retry when M5 history becomes available.
         }
       // Require a later M5 bar so a forming candle is never used.
-      if(iBarShift(_Symbol,PERIOD_M5,g_start,true)<1)
+      if(iBarShift(_Symbol,PERIOD_M5,g_candleOpen,true)<1)
         {
          if(changed) ChartRedraw(0);
          return;
@@ -327,7 +319,7 @@ void Refresh()
       // Exact doji: no directional level today.
      }
 
-   if(g_hasLevel)
+   if(g_hasLevel && ResolveDrawingAnchors())
      {
       if(ObjectFind(0,g_line)<0 && DrawLine()) changed=true;
       if(ObjectFind(0,g_line)>=0 && PositionLabel()) changed=true;
@@ -340,7 +332,7 @@ int OnInit()
    if(InpBrokerWinterUTCMinutes< -720 || InpBrokerWinterUTCMinutes>840 ||
       InpBrokerSummerUTCMinutes< -720 || InpBrokerSummerUTCMinutes>840 ||
       InpLineWidth<1 || InpLineWidth>5 || InpFontSize<6 || InpFontSize>36 ||
-      InpRightMarginPx<0 || InpRightMarginPx>500 || InpFont=="")
+      InpFont=="")
      {
       Print("5M Candle 9 AM: invalid inputs.");
       return INIT_PARAMETERS_INCORRECT;
