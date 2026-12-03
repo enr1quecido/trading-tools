@@ -12,7 +12,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.30"
+#property version   "1.32"
 #property description "H1 Volume Levels by Enrique Briceno"
 #property strict
 #property indicator_chart_window
@@ -66,12 +66,14 @@ input ENUM_LINE_STYLE ThirdLineStyle = STYLE_DOT;
 input group "Appearance"
 input bool ShowLevelText = true;                // Show or hide all three text labels
 input int TextFontSize = 9;
-input int LabelRightMarginPx = 72;            // Distance from right chart edge, in pixels
 input int LineWidth = 1;                       // Non-solid MT5 lines use width 1
 
 string g_instancePrefix="";
 string g_levelNames[3];
 string g_labelNames[3];
+// Per-level anchors resolved from actual chart bars (broker time).
+datetime g_firstDayBar[3];
+datetime g_labelBarTime[3];
 datetime g_activeDay=0;
 int g_currentBrokerOffset=0;
 datetime g_currentUTC=0;
@@ -259,7 +261,7 @@ bool GetReference(datetime &referenceDay,datetime &asOf)
   }
 
 // Remove only objects created by THIS indicator instance, including
-// OBJ_TREND lines and OBJ_LABEL text. ObjectsDeleteAll is synchronous.
+// OBJ_TREND lines and OBJ_TEXT captions. ObjectsDeleteAll is synchronous.
 void DeleteLevels()
   {
    if(g_instancePrefix!="")
@@ -278,19 +280,53 @@ void CleanLegacyH1Objects()
    previous+=ObjectsDeleteAll(0,"H1VLevels127_",0,-1);
    previous+=ObjectsDeleteAll(0,"H1VLevels128_",0,-1);
    previous+=ObjectsDeleteAll(0,"H1VLevels129_",0,-1);
+   previous+=ObjectsDeleteAll(0,"H1VLevels130_",0,-1);
+   previous+=ObjectsDeleteAll(0,"H1VLevels131_",0,-1);
    if(previous>0)
-      PrintFormat("H1 Volume Levels v1.30: removed %d orphaned legacy objects",previous);
+      PrintFormat("H1 Volume Levels v1.32: removed %d orphaned legacy objects",previous);
+  }
+
+// Resolve graphical anchors from actual bars on the VISIBLE timeframe.
+// A CFD may have no bar at 00:00 broker time. Using 00:05 blindly can
+// put a label to the left of the day divider or among unrelated candles.
+// This follows the known-good 5M Candle 9 AM indicator approach.
+bool ResolveDrawingAnchors(const int index,const datetime barOpen)
+  {
+   if(g_firstDayBar[index]>0 && g_labelBarTime[index]>0)
+      return true;
+
+   datetime brokerMidnight=DayStart(barOpen);
+   if(brokerMidnight<=0 || barOpen<brokerMidnight)
+      return false;
+
+   MqlRates dayBars[];
+   ArraySetAsSeries(dayBars,false);
+   int copied=CopyRates(_Symbol,_Period,brokerMidnight,barOpen,dayBars);
+   if(copied<1 || dayBars[0].time<brokerMidnight ||
+      dayBars[0].time>barOpen)
+      return false; // Retry when chart history becomes available.
+
+   g_firstDayBar[index]=dayBars[0].time;
+   // One REAL chart bar of padding, exactly as in 5M Candle 9 AM.
+   g_labelBarTime[index]=(copied>=2)?dayBars[1].time:g_firstDayBar[index];
+   return true;
   }
 
 bool DrawLevel(int index,datetime closingServerTime,double price,string type)
   {
+   // Keep the full-day line, but start at the FIRST REAL CHART BAR of
+   // the broker day rather than inventing a nonexistent midnight bar.
+   datetime lineStart=g_firstDayBar[index];
    datetime lineEnd=DayStart(closingServerTime)+86400-1;
-   if(closingServerTime<=0 || closingServerTime>=lineEnd)return false;
+   if(closingServerTime<=0 || lineStart<=0 || lineStart>=lineEnd ||
+      closingServerTime>=lineEnd)
+      return false;
+
    string line=g_levelNames[index];
    if(ObjectFind(0,line)<0)
      {
       ResetLastError();
-      if(!ObjectCreate(0,line,OBJ_TREND,0,closingServerTime,price,lineEnd,price))
+      if(!ObjectCreate(0,line,OBJ_TREND,0,lineStart,price,lineEnd,price))
         {
          PrintFormat("H1 Volume Levels: cannot draw line (%d)",GetLastError());
          return false;
@@ -309,18 +345,12 @@ bool DrawLevel(int index,datetime closingServerTime,double price,string type)
                    StringFormat("H1 %s at %s: %s",type,
                                 TimeToString(closingServerTime,TIME_DATE|TIME_MINUTES),
                                 DoubleToString(price,_Digits)));
-
-   // Label placement is handled separately by PositionPriceLabel().
-   // A screen-anchored OBJ_LABEL stays at the visible chart's right edge.
-   // Its Y coordinate is recalculated from the level's price whenever
-   // the chart scale, zoom, or view changes.
    return true;
   }
 
-// Show each label at the VISIBLE chart's right edge, just above its price
-// level. Unlike OBJ_TEXT, OBJ_LABEL is anchored to screen pixels, not a
-// future broker-midnight time. Its Y follows the chart's price scale.
-// The trading-level OBJ_TREND remains unchanged and still ends at midnight.
+// Like 5M Candle 9 AM: label at second REAL chart bar of this broker day.
+// ANCHOR_LEFT_UPPER extends text to the RIGHT and BELOW the level line.
+// This time/price object moves with chart scrolling and zooming.
 bool PositionPriceLabel(const int index)
   {
    string line=g_levelNames[index];
@@ -333,68 +363,49 @@ bool PositionPriceLabel(const int index)
       return false;
      }
 
-   long chartHeight=ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
-   double visibleMin=ChartGetDouble(0,CHART_PRICE_MIN,0);
-   double visibleMax=ChartGetDouble(0,CHART_PRICE_MAX,0);
-   if(chartHeight<=20 || visibleMax<=visibleMin)return false;
-
+   datetime labelTime=g_labelBarTime[index];
+   if(labelTime<=0)return false;
    double levelPrice=ObjectGetDouble(0,line,OBJPROP_PRICE,0);
-   // Hide labels for levels outside the visible price scale.
-   if(levelPrice<=visibleMin || levelPrice>=visibleMax)
-     {
-      if(ObjectFind(0,label)>=0)
-         return ObjectDelete(0,label);
-      return false;
-     }
-
-   // Convert the current level price into the main chart's Y coordinate.
-   // Chart price maximum is at the top (Y=0), minimum at the bottom.
-   int pixelY=(int)MathRound((visibleMax-levelPrice) /
-                             (visibleMax-visibleMin) * (double)chartHeight);
-   if(pixelY<12 || pixelY>=chartHeight-5)
-     {
-      if(ObjectFind(0,label)>=0)
-         return ObjectDelete(0,label);
-      return false;
-     }
-
    bool changed=false;
-   // Prior builds used OBJ_TEXT with this name. Replace it if retained.
+
+   // If a former build's screen-fixed label survives, replace its type.
    if(ObjectFind(0,label)>=0 &&
-      (ENUM_OBJECT)ObjectGetInteger(0,label,OBJPROP_TYPE)!=OBJ_LABEL)
+      (ENUM_OBJECT)ObjectGetInteger(0,label,OBJPROP_TYPE)!=OBJ_TEXT)
      {
       ObjectDelete(0,label);
       changed=true;
      }
+
    if(ObjectFind(0,label)<0)
      {
       ResetLastError();
-      if(!ObjectCreate(0,label,OBJ_LABEL,0,0,0))
+      if(!ObjectCreate(0,label,OBJ_TEXT,0,labelTime,levelPrice))
         {
          PrintFormat("H1 Volume Levels: cannot create level label (%d)",GetLastError());
          return false;
         }
       changed=true;
      }
+   else
+     {
+      datetime previousTime=(datetime)ObjectGetInteger(0,label,OBJPROP_TIME,0);
+      double previousPrice=ObjectGetDouble(0,label,OBJPROP_PRICE,0);
+      if(previousTime!=labelTime || MathAbs(previousPrice-levelPrice)>_Point*0.1)
+        {
+         if(!ObjectMove(0,label,0,labelTime,levelPrice))return false;
+         changed=true;
+        }
+     }
 
-   // Label's RIGHT/BOTTOM anchor lies just inside the chart's price scale,
-   // keeping the text above the line. X is independent of chart scrolling.
-   int labelY=pixelY-3;
-   if((int)ObjectGetInteger(0,label,OBJPROP_XDISTANCE)!=LabelRightMarginPx ||
-      (int)ObjectGetInteger(0,label,OBJPROP_YDISTANCE)!=labelY)
-      changed=true;
-
-   ObjectSetInteger(0,label,OBJPROP_CORNER,CORNER_RIGHT_UPPER);
-   ObjectSetInteger(0,label,OBJPROP_ANCHOR,ANCHOR_RIGHT_LOWER);
-   ObjectSetInteger(0,label,OBJPROP_XDISTANCE,LabelRightMarginPx);
-   ObjectSetInteger(0,label,OBJPROP_YDISTANCE,labelY);
    ObjectSetString(0,label,OBJPROP_TEXT,caption);
    ObjectSetString(0,label,OBJPROP_FONT,"Arial");
    ObjectSetInteger(0,label,OBJPROP_FONTSIZE,TextFontSize);
    ObjectSetInteger(0,label,OBJPROP_COLOR,LevelColor(index));
+   ObjectSetInteger(0,label,OBJPROP_ANCHOR,ANCHOR_LEFT_UPPER);
    ObjectSetInteger(0,label,OBJPROP_BACK,false);
    ObjectSetInteger(0,label,OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,label,OBJPROP_HIDDEN,true);
+   ObjectSetString(0,label,OBJPROP_TOOLTIP,"\n");
    return changed;
   }
 
@@ -408,6 +419,7 @@ bool DrawH1DirectionalLevel(int index,datetime asOf)
    int copied=CopyRates(_Symbol,PERIOD_H1,barOpen,barOpen,h1);
    if(copied!=1 || h1[0].time!=barOpen)return false;
    if(iBarShift(_Symbol,PERIOD_H1,barOpen,true)<1)return false;
+   if(!ResolveDrawingAnchors(index,barOpen))return false;
    if(h1[0].close>h1[0].open)
       return DrawLevel(index,barEnd,h1[0].high,"bullish HIGH");
    if(h1[0].close<h1[0].open)
@@ -429,6 +441,11 @@ void UpdateLevels()
      {
       DeleteLevels();
       g_activeDay=referenceDay;
+      for(int i=0;i<3;i++)
+        {
+         g_firstDayBar[i]=0;
+         g_labelBarTime[i]=0;
+        }
       changed=true;
      }
    for(int i=0;i<3;i++)
@@ -449,15 +466,14 @@ int OnInit()
       SecondCloseHour==ThirdCloseHour ||
       BrokerWinterUTCOffsetHours< -12 || BrokerWinterUTCOffsetHours>14 ||
       BrokerSummerUTCOffsetHours< -12 || BrokerSummerUTCOffsetHours>14 ||
-      LineWidth<1 || LineWidth>5 || TextFontSize<6 || TextFontSize>36 ||
-      LabelRightMarginPx<0 || LabelRightMarginPx>500)
+      LineWidth<1 || LineWidth>5 || TextFontSize<6 || TextFontSize>36)
      {
       Print("H1 Volume Levels: invalid inputs (hours 1-23, distinct, width 1-5).");
       return INIT_PARAMETERS_INCORRECT;
      }
    CleanLegacyH1Objects();
    // Unique prefix for this running instance. OnDeinit deletes ALL its objects.
-   g_instancePrefix="H1VLevels130_"+IntegerToString(ChartID())+"_"+
+   g_instancePrefix="H1VLevels132_"+IntegerToString(ChartID())+"_"+
                     IntegerToString((long)GetTickCount())+"_";
    for(int i=0;i<3;i++)
      {
