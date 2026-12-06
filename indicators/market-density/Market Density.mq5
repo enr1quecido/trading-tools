@@ -2,15 +2,15 @@
 //| Market Density.mq5                                               |
 //| Author: Enrique Briceno                                          |
 //| Copyright (c) 2026 Enrique Briceno                               |
-//| License: MIT (SPDX-License-Identifier: MIT)                      |
-//| GitHub: https://github.com/enr1quecido/trading-tools             |
+//| License: MIT (SPDX-License-Identifier: MIT)                       |
+//| GitHub: https://github.com/enr1quecido/trading-tools              |
 //|                                                                  |
 //| Daily ATR snapshot.                                              |
 //| This indicator does not execute or manage trades.                |
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.00"
+#property version   "1.01"
 #property description "Daily market volatility classification using native ATR."
 #property strict
 #property indicator_chart_window
@@ -20,6 +20,10 @@
 input group "ATR settings"
 input int             ATRPeriod            = 6;
 input ENUM_TIMEFRAMES ATRTimeframe         = PERIOD_M5;
+// Recalculate P25, P50 and P75 from the last 250 trading sessions.
+// Use the same instrument, ATR period, timeframe and classification time.
+input group "ATR calibration - Review monthly or quarterly"
+input double          MedianATR            = 39.0; // Median ATR (P50, reference only)
 input double          LowDensityThreshold  = 33.0;
 input double          HighDensityThreshold = 47.0;
 
