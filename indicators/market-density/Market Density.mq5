@@ -5,13 +5,13 @@
 //| License: MIT (SPDX-License-Identifier: MIT)                       |
 //| GitHub: https://github.com/enr1quecido/trading-tools              |
 //|                                                                  |
-//| Daily ATR snapshot.                                              |
+//| Continuous or daily ATR snapshot.                                |
 //| This indicator does not execute or manage trades.                |
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.01"
-#property description "Daily market volatility classification using native ATR."
+#property version   "1.04"
+#property description "Continuous or daily market volatility classification using native ATR."
 #property strict
 #property indicator_chart_window
 #property indicator_buffers 0
@@ -21,23 +21,27 @@ input group "ATR settings"
 input int             ATRPeriod            = 6;
 input ENUM_TIMEFRAMES ATRTimeframe         = PERIOD_M5;
 // Recalculate P25, P50 and P75 from the last 250 trading sessions.
-// Use the same instrument, ATR period, timeframe and classification time.
+// Use the same instrument, ATR period, timeframe and sampling schedule.
+// Continuous mode needs calibration across the intended trading hours.
 input group "ATR calibration - Review monthly or quarterly"
 input double          MedianATR            = 39.0; // Median ATR (P50, reference only)
 input double          LowDensityThreshold  = 33.0;
 input double          HighDensityThreshold = 47.0;
 
-input group "Classification time (Berlin)"
+input group "Classification mode and time (Berlin)"
+input bool            ContinuousMode       = true;
+// The hour and minute apply only when ContinuousMode=false.
 input int             ClassificationHour   = 9;
 input int             ClassificationMinute = 30;
 
 input group "Text appearance"
 input string          FontName             = "Arial";
-input int             FontSize             = 10;
-input color           TextColor            = clrTeal;
+input int             FontSize             = 8;
+input color           TextColor            = clrDarkSlateGray;
 input int             XDistance            = 15;
 input int             YDistance            = 20;
 input bool            ShowATRValue         = true;
+input bool            ShowReferenceValue   = true;
 
 enum ENUM_DENSITY_STATE
   {
@@ -51,9 +55,10 @@ enum ENUM_DENSITY_STATE
 int                g_atrHandle = INVALID_HANDLE;
 ENUM_TIMEFRAMES    g_atrTimeframe = PERIOD_M5;
 int                g_periodSeconds = 0;
-string             g_statusLabel = "", g_valueLabel = "";
+string             g_statusLabel = "", g_referenceLabel = "", g_valueLabel = "";
 datetime           g_day = 0, g_cutoffUTC = 0, g_midnightUTC = 0;
 datetime           g_targetBar = 0;
+datetime           g_lastContinuousBar = 0;
 datetime           g_lastRefreshUTC = 0;
 bool               g_hasSnapshot = false;
 double             g_atrValue = 0.0;
@@ -151,10 +156,52 @@ datetime ReadUTC()
    return TimeGMT();
   }
 
-// Only the two unique labels belonging to this indicator are removed.
+// Legacy versions generated names from ChartID and a microsecond counter.
+// A chart/template saved with such objects can restore them on restart.
+// Match only the exact old naming scheme, including optional collision Xs.
+bool IsLegacyNumber(const string value)
+  {
+   int length=StringLen(value);
+   if(length==0) return false;
+   int start=(StringGetCharacter(value,0)=='-')?1:0;
+   if(start==length) return false;
+   for(int i=start;i<length;i++)
+     {
+      ushort ch=StringGetCharacter(value,i);
+      if(ch<'0' || ch>'9') return false;
+     }
+   return true;
+  }
+
+bool IsLegacyLabel(const string name)
+  {
+   if(StringFind(name,"MD_")!=0) return false;
+   string parts[];
+   if(StringSplit(name,'_',parts)!=4) return false;
+   if(!IsLegacyNumber(parts[1]) || !IsLegacyNumber(parts[2])) return false;
+   string suffix=parts[3];
+   int pos=0;
+   while(pos<StringLen(suffix) && StringGetCharacter(suffix,pos)=='X') pos++;
+   suffix=StringSubstr(suffix,pos);
+   return (suffix=="STATUS" || suffix=="ATR");
+  }
+
+// One Market Density instance per chart. Clean up orphaned labels only
+// from older versions, even when the restored chart has a new ChartID.
+void RemoveLegacyLabels()
+  {
+   for(int i=ObjectsTotal(0,0,OBJ_LABEL)-1;i>=0;i--)
+     {
+      string name=ObjectName(0,i,0,OBJ_LABEL);
+      if(IsLegacyLabel(name)) ObjectDelete(0,name);
+     }
+  }
+
+// Only the three fixed labels belonging to this indicator are removed.
 void DeleteObjects()
   {
    if(g_statusLabel!="") ObjectDelete(0,g_statusLabel);
+   if(g_referenceLabel!="") ObjectDelete(0,g_referenceLabel);
    if(g_valueLabel!="") ObjectDelete(0,g_valueLabel);
   }
 
@@ -197,17 +244,31 @@ void Render()
   {
    if(g_drawnState==(int)g_state) return;
    bool ok=SetLabel(g_statusLabel,"MARKET DENSITY: "+StateText(g_state),YDistance);
+
+   // Each row is an independent, right-aligned OBJ_LABEL.
+   int dpi=(int)TerminalInfoInteger(TERMINAL_SCREEN_DPI);
+   if(dpi<=0) dpi=96;
+   int lineHeight=(int)MathCeil(FontSize*dpi/72.0)+8;
+   int y=YDistance+lineHeight;
+
+   // The configured median is a reference, even while waiting for data.
+   if(ShowReferenceValue)
+     {
+      string reference="Reference ATR: "+DoubleToString(MedianATR,2)+" pts";
+      if(!SetLabel(g_referenceLabel,reference,y)) ok=false;
+      y+=lineHeight;
+     }
+   else if(ObjectFind(0,g_referenceLabel)>=0)
+     {
+      if(!ObjectDelete(0,g_referenceLabel)) ok=false;
+     }
+
    bool showValue=ShowATRValue && g_hasSnapshot &&
                   (g_state==DENSITY_LOW || g_state==DENSITY_MEDIUM || g_state==DENSITY_HIGH);
    if(showValue)
      {
-      // OBJ_LABEL is single-line; use a second right-aligned label.
-      int dpi=(int)TerminalInfoInteger(TERMINAL_SCREEN_DPI);
-      if(dpi<=0) dpi=96;
-      int lineHeight=(int)MathCeil(FontSize*dpi/72.0)+8;
-      string value="ATR("+IntegerToString(ATRPeriod)+"): "+
-                   DoubleToString(g_atrValue,2)+" pts";
-      if(!SetLabel(g_valueLabel,value,YDistance+lineHeight)) ok=false;
+      string value="Current ATR: "+DoubleToString(g_atrValue,2)+" pts";
+      if(!SetLabel(g_valueLabel,value,y)) ok=false;
      }
    else if(ObjectFind(0,g_valueLabel)>=0)
      {
@@ -249,19 +310,19 @@ void ResetDay(datetime day)
    g_targetBar=ResolveTargetBar();
   }
 
-bool ReadATR(double &value)
+bool ReadATR(const datetime targetBar,double &value)
   {
-   if(g_targetBar<=0 || g_atrHandle==INVALID_HANDLE) return false;
-   // exact=true prevents using the previous session when data is missing.
-   int shift=iBarShift(_Symbol,g_atrTimeframe,g_targetBar,true);
+   if(targetBar<=0 || g_atrHandle==INVALID_HANDLE) return false;
+   // exact=true prevents substitution of another candle.
+   int shift=iBarShift(_Symbol,g_atrTimeframe,targetBar,true);
    if(shift<1) return false; // Never read the current/forming bar.
-   if(iTime(_Symbol,g_atrTimeframe,shift)!=g_targetBar) return false;
+   if(iTime(_Symbol,g_atrTimeframe,shift)!=targetBar) return false;
    double atr[1];
    // Time range with identical endpoints selects the exact opening time.
    // Unlike a shift-based request, this remains fixed if a new bar opens.
-   if(CopyBuffer(g_atrHandle,0,g_targetBar,g_targetBar,atr)!=1) return false;
+   if(CopyBuffer(g_atrHandle,0,targetBar,targetBar,atr)!=1) return false;
    if(!SeriesInfoInteger(_Symbol,g_atrTimeframe,SERIES_SYNCHRONIZED)) return false;
-   shift=iBarShift(_Symbol,g_atrTimeframe,g_targetBar,true);
+   shift=iBarShift(_Symbol,g_atrTimeframe,targetBar,true);
    if(shift<1 || (long)BarsCalculated(g_atrHandle)<(long)shift+ATRPeriod+1) return false;
    if(!MathIsValidNumber(atr[0]) || atr[0]==EMPTY_VALUE || atr[0]<0.0) return false;
    value=atr[0]; // Native ATR in PRICE units; never divide by _Point.
@@ -275,8 +336,54 @@ ENUM_DENSITY_STATE Classify(double value)
    return DENSITY_MEDIUM; // Both boundaries are inclusive.
   }
 
+// Continuous mode uses the latest confirmed closed bar (shift 1).
+// It does not depend on Berlin time or the broker's UTC offset.
+void RefreshContinuous()
+  {
+   datetime target=iTime(_Symbol,g_atrTimeframe,1);
+   if(target<=0 || !SeriesInfoInteger(_Symbol,g_atrTimeframe,SERIES_SYNCHRONIZED))
+     {
+      g_hasSnapshot=false;
+      g_state=DENSITY_NO_DATA;
+      Render();
+      return;
+     }
+   // Reuse the last valid value until another ATR candle closes.
+   if(g_hasSnapshot && target==g_lastContinuousBar)
+     {
+      Render();
+      return;
+     }
+   double value=0.0;
+   if(!ReadATR(target,value) || iTime(_Symbol,g_atrTimeframe,1)!=target)
+     {
+      // History/ATR may still be loading, or a new candle may have opened.
+      // Retry on the next refresh without displaying an unconfirmed value.
+      g_hasSnapshot=false;
+      g_state=DENSITY_NO_DATA;
+      Render();
+      return;
+     }
+   g_lastContinuousBar=target;
+   g_atrValue=value;
+   g_hasSnapshot=true;
+   g_state=Classify(value);
+   // Refresh the ATR text even if LOW/MEDIUM/HIGH has not changed.
+   g_drawnState=-1;
+   Render();
+  }
+
 void Refresh()
   {
+   if(ContinuousMode)
+     {
+      // In visual testing use simulated server time only for throttling.
+      datetime now=MQLInfoInteger(MQL_TESTER)?TimeCurrent():TimeGMT();
+      if(now>0 && now==g_lastRefreshUTC) return;
+      g_lastRefreshUTC=now;
+      RefreshContinuous();
+      return;
+     }
    datetime utcNow=ReadUTC();
    if(utcNow<=0)
      {
@@ -320,7 +427,7 @@ void Refresh()
      }
 
    double value=0.0;
-   if(ReadATR(value))
+   if(ReadATR(g_targetBar,value))
      {
       g_atrValue=value;
       g_hasSnapshot=true;
@@ -359,21 +466,23 @@ int OnInit()
       Print("Market Density: iATR creation failed. Error ",GetLastError());
       return INIT_FAILED;
      }
-   string prefix="MD_"+IntegerToString(ChartID())+"_"+
-                 IntegerToString((long)GetMicrosecondCount())+"_";
-   while(ObjectFind(0,prefix+"STATUS")>=0 || ObjectFind(0,prefix+"ATR")>=0)
-      prefix+="X";
-   g_statusLabel=prefix+"STATUS";
-   g_valueLabel=prefix+"ATR";
    IndicatorSetString(INDICATOR_SHORTNAME,"Market Density");
 
-   // Timer runs without ticks, including at Berlin midnight. In the
+   // Timer checks for newly closed candles and scheduled midnight resets. In the
    // visual tester, OnCalculate follows simulated time instead.
    if(!MQLInfoInteger(MQL_TESTER) && !EventSetTimer(1))
      {
       Print("Market Density: timer could not start. Error ",GetLastError());
       return INIT_FAILED;
      }
+   // Object names are chart-local. Keep them stable across midnight,
+   // terminal restarts, timeframe changes and indicator reinitialization.
+   // SetLabel() updates a restored label instead of creating a duplicate.
+   g_statusLabel="MarketDensity_STATUS";
+   g_referenceLabel="MarketDensity_REFERENCE";
+   g_valueLabel="MarketDensity_ATR";
+   RemoveLegacyLabels();
+   g_drawnState=-1;
    Refresh();
    return INIT_SUCCEEDED;
   }
