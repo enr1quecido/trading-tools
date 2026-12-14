@@ -10,7 +10,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.53"
+#property version   "1.54"
 #property description "Session Highs & Lows by Enrique Briceno"
 #property strict
 #property indicator_chart_window
@@ -275,7 +275,8 @@ void DrawLine(string suffix,datetime startTime,datetime endTime,
                    description+" " +DoubleToString(price,_Digits));
   }
 
-void DrawText(string suffix,datetime time,double price,string caption,color textColor)
+// Screen-positioned labels follow the visible part of their own line.
+void DrawText(string suffix,string caption,color textColor)
   {
    string name=g_prefix+"TXT_"+suffix;
    if(!InpShowText)
@@ -285,17 +286,75 @@ void DrawText(string suffix,datetime time,double price,string caption,color text
      }
    if(ObjectFind(0,name)<0)
      {
-      if(!ObjectCreate(0,name,OBJ_TEXT,0,time,price)) return;
+      if(!ObjectCreate(0,name,OBJ_LABEL,0,0,0)) return;
      }
-   else ObjectMove(0,name,0,time,price);
-
+   ObjectSetInteger(0,name,OBJPROP_TIMEFRAMES,OBJ_NO_PERIODS);
    ObjectSetString(0,name,OBJPROP_TEXT,caption);
    ObjectSetString(0,name,OBJPROP_FONT,"Arial");
    ObjectSetInteger(0,name,OBJPROP_FONTSIZE,9);
    ObjectSetInteger(0,name,OBJPROP_COLOR,textColor);
+   ObjectSetInteger(0,name,OBJPROP_CORNER,CORNER_LEFT_UPPER);
    ObjectSetInteger(0,name,OBJPROP_ANCHOR,ANCHOR_LEFT_UPPER);
    ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
+   ObjectSetInteger(0,name,OBJPROP_BACK,false);
+  }
+
+// Keep labels under the first visible part of each finite line.
+// A historical line outside the viewport must not leave a floating label.
+void RepositionLabels()
+  {
+   if(!InpShowText || g_prefix=="") return;
+   int width=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS);
+   int height=(int)ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
+   if(width<=12 || height<=12) return;
+   int window=0;
+   datetime left=0,right=0;
+   double unusedPrice=0.0;
+   if(!ChartXYToTimePrice(0,0,height/2,window,left,unusedPrice) || window!=0)
+      return;
+   if(!ChartXYToTimePrice(0,width-1,height/2,window,right,unusedPrice) || window!=0)
+      return;
+   if(left<=0 || right<left) return;
+
+   string prefix=g_prefix+"TXT_";
+   bool changed=false;
+   int total=ObjectsTotal(0,0,OBJ_LABEL);
+   for(int i=0;i<total;i++)
+     {
+      string name=ObjectName(0,i,0,OBJ_LABEL);
+      if(StringFind(name,prefix)!=0) continue;
+      string line=g_prefix+StringSubstr(name,StringLen(prefix));
+      bool visible=false;
+      int x=0,y=0;
+      if(ObjectFind(0,line)>=0)
+        {
+         datetime start=(datetime)ObjectGetInteger(0,line,OBJPROP_TIME,0);
+         datetime end=(datetime)ObjectGetInteger(0,line,OBJPROP_TIME,1);
+         double price=ObjectGetDouble(0,line,OBJPROP_PRICE,0);
+         if(start<=right && end>=left)
+           {
+            datetime at=(start<left)?left:start;
+            if(ChartTimePriceToXY(0,0,at,price,x,y))
+              {
+               if(start<left || x<6) x=6;
+               y+=2;
+               visible=(x<width && y>=2 && y<height);
+              }
+           }
+        }
+      if(visible)
+        {
+         if(ObjectGetInteger(0,name,OBJPROP_XDISTANCE)!=x)
+           {ObjectSetInteger(0,name,OBJPROP_XDISTANCE,x);changed=true;}
+         if(ObjectGetInteger(0,name,OBJPROP_YDISTANCE)!=y)
+           {ObjectSetInteger(0,name,OBJPROP_YDISTANCE,y);changed=true;}
+        }
+      long visibility=visible?OBJ_ALL_PERIODS:OBJ_NO_PERIODS;
+      if(ObjectGetInteger(0,name,OBJPROP_TIMEFRAMES)!=visibility)
+        {ObjectSetInteger(0,name,OBJPROP_TIMEFRAMES,visibility);changed=true;}
+     }
+   if(changed) ChartRedraw(0);
   }
 
 void Status(string message)
@@ -537,14 +596,13 @@ void Refresh()
       string highName=LevelName(g.session,true);
       string lowName=LevelName(g.session,false);
       string tag=session+"_"+IntegerToString(g.key)+"_";
-      datetime textAt=g.lineStartServer;
 
       DrawLine(tag+"HIGH",g.lineStartServer,g.lineEndServer,g.high,
                c,InpHighLineStyle,highName);
       DrawLine(tag+"LOW",g.lineStartServer,g.lineEndServer,g.low,
                c,InpLowLineStyle,lowName);
-      DrawText(tag+"HIGH",textAt,g.high,highName,c);
-      DrawText(tag+"LOW",textAt,g.low,lowName,c);
+      DrawText(tag+"HIGH",highName,c);
+      DrawText(tag+"LOW",lowName,c);
 
       if(InpShowBuySellLevels)
         {
@@ -556,9 +614,9 @@ void Refresh()
                   InpBreakoutColor,STYLE_DASH,session+" BUY threshold");
          DrawLine(tag+"SELL",thresholdStart,g.lineEndServer,sell,
                   InpBreakoutColor,STYLE_DASH,session+" SELL threshold");
-         DrawText(tag+"BUY",thresholdStart,buy,
+         DrawText(tag+"BUY",
                   session+" BUY +1p "+DoubleToString(buy,_Digits),InpBreakoutColor);
-         DrawText(tag+"SELL",thresholdStart,sell,
+         DrawText(tag+"SELL",
                   session+" SELL -1p "+DoubleToString(sell,_Digits),InpBreakoutColor);
         }
 
@@ -571,6 +629,7 @@ void Refresh()
    Status(StringFormat("M5 %d bars | Asia %d | Europe %d | USA %d | Latest Europe %s",
                        copied,drawn[0],drawn[1],drawn[2],europeLatest));
    g_hasCalculated=true;
+   RepositionLabels();
    ChartRedraw(0);
   }
 
@@ -612,7 +671,7 @@ int OnInit()
    g_pip=(_Digits==3 || _Digits==5)?10.0*_Point:_Point;
    g_prefix="SHL_"+InpObjectTag+"_";
    IndicatorSetString(INDICATOR_SHORTNAME,"Session Highs & Lows");
-   EventSetTimer(15);
+   EventSetTimer(1);
    Refresh();
    return INIT_SUCCEEDED;
   }
@@ -627,6 +686,13 @@ void OnDeinit(const int reason)
 void OnTimer()
   {
    Refresh();
+   RepositionLabels();
+  }
+
+void OnChartEvent(const int id,const long &lparam,const double &dparam,
+                  const string &sparam)
+  {
+   if(id==CHARTEVENT_CHART_CHANGE) RepositionLabels();
   }
 
 int OnCalculate(const int rates_total,const int prev_calculated,
