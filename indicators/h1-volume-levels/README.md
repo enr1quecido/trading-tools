@@ -1,6 +1,6 @@
 # H1 Volume Levels
 
-Version 1.32 — MetaTrader 5 indicator by Enrique Briceno.
+Version 1.34 — MetaTrader 5 indicator by Enrique Briceno.
 
 Displays up to three price levels taken from **completed H1 candles** at configurable closing times. Each level uses the candle's **high when bullish** or **low when bearish**, with an editable text label. The indicator works on charts of any timeframe and does **not** execute or manage trades.
 
@@ -14,7 +14,7 @@ Despite its name, **H1 Volume Levels measures price levels, not trading volume**
 - Defaults to H1 candles **closing** at 08:00, 09:00 and 10:00 **Berlin time**. For example, the 08:00 level uses the H1 candle that opened at 07:00.
 - Uses **H1 price data** regardless of the timeframe displayed on the chart.
 - Once the relevant H1 candle has closed and is confirmed, draws its level retrospectively from the **first real chart bar of that broker day** to just before the next **broker midnight**. The level is **not known at the beginning of the day**.
-- Places each label near the **second real chart bar of the day** (when available), using the chart's time/price coordinates. Labels appear **below** their lines and move with the candles when scrolling or zooming.
+- Places each label near the **first visible chart bar of the selected broker day**, with one visible bar of right padding when available. Labels appear **below** their lines, move with the chart as you scroll or zoom, and never cross into the previous broker day.
 - Shows the currently selected broker day rather than drawing levels for many days simultaneously. The default `VISIBLE_CHART_DAY` follows the chart day being viewed; `BROKER_TODAY` uses the current broker-server date.
 - Removes its chart objects when the indicator is detached.
 
@@ -67,7 +67,7 @@ After upgrading, remove the old indicator from the chart (**Ctrl+I**) and attach
 - By default the hours are in **Berlin local time** (CET/CEST), not necessarily broker time. Select `LEVEL_BROKER_TIME` for direct broker-server hours.
 - Live automatic broker-offset detection requires a working connection and accurate computer clock. Historical offset adjustment assumes the broker follows **European daylight-saving transitions**; some brokers use different schedules. Check placement around DST changes.
 - In the **Strategy Tester**, automatic offset detection is unsupported when using Berlin time: select `OFFSET_MANUAL` and supply the correct winter/summer offsets for the historical broker data.
-- A missing exact H1 candle, incomplete H1 history, absent chart bars for drawing anchors, or an unverified clock can prevent a level from appearing. The indicator does not substitute a different candle.
+- A missing exact H1 candle, incomplete H1 history, absent chart bars for drawing anchors, or an unverified clock can prevent a level from appearing. Labels are shown only when part of their selected broker day is visible. The indicator does not substitute a different candle.
 - Lines may be drawn back to the start of the broker day **only after** the selected H1 candle has closed. Do not interpret that retrospective drawing as an earlier signal.
 - The indicator does not calculate trading volume, place orders, or manage positions.
 
