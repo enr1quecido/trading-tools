@@ -12,7 +12,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.32"
+#property version   "1.34"
 #property description "H1 Volume Levels by Enrique Briceno"
 #property strict
 #property indicator_chart_window
@@ -73,7 +73,6 @@ string g_levelNames[3];
 string g_labelNames[3];
 // Per-level anchors resolved from actual chart bars (broker time).
 datetime g_firstDayBar[3];
-datetime g_labelBarTime[3];
 datetime g_activeDay=0;
 int g_currentBrokerOffset=0;
 datetime g_currentUTC=0;
@@ -282,8 +281,10 @@ void CleanLegacyH1Objects()
    previous+=ObjectsDeleteAll(0,"H1VLevels129_",0,-1);
    previous+=ObjectsDeleteAll(0,"H1VLevels130_",0,-1);
    previous+=ObjectsDeleteAll(0,"H1VLevels131_",0,-1);
+   previous+=ObjectsDeleteAll(0,"H1VLevels132_",0,-1);
+   previous+=ObjectsDeleteAll(0,"H1VLevels133_",0,-1);
    if(previous>0)
-      PrintFormat("H1 Volume Levels v1.32: removed %d orphaned legacy objects",previous);
+      PrintFormat("H1 Volume Levels v1.34: removed %d orphaned legacy objects",previous);
   }
 
 // Resolve graphical anchors from actual bars on the VISIBLE timeframe.
@@ -292,7 +293,7 @@ void CleanLegacyH1Objects()
 // This follows the known-good 5M Candle 9 AM indicator approach.
 bool ResolveDrawingAnchors(const int index,const datetime barOpen)
   {
-   if(g_firstDayBar[index]>0 && g_labelBarTime[index]>0)
+   if(g_firstDayBar[index]>0)
       return true;
 
    datetime brokerMidnight=DayStart(barOpen);
@@ -301,21 +302,62 @@ bool ResolveDrawingAnchors(const int index,const datetime barOpen)
 
    MqlRates dayBars[];
    ArraySetAsSeries(dayBars,false);
+
    int copied=CopyRates(_Symbol,_Period,brokerMidnight,barOpen,dayBars);
-   if(copied<1 || dayBars[0].time<brokerMidnight ||
-      dayBars[0].time>barOpen)
-      return false; // Retry when chart history becomes available.
+   if(copied<1 || dayBars[0].time<brokerMidnight || dayBars[0].time>barOpen)
+      return false;
 
    g_firstDayBar[index]=dayBars[0].time;
-   // One REAL chart bar of padding, exactly as in 5M Candle 9 AM.
-   g_labelBarTime[index]=(copied>=2)?dayBars[1].time:g_firstDayBar[index];
+   return true;
+  }
+
+// Find a visible time INSIDE the selected broker day.
+// Unlike a screen-fixed label, this never crosses into the previous day.
+bool FindVisibleLabelTime(const int index,datetime &labelTime)
+  {
+   labelTime=0;
+   datetime dayFirstBar=g_firstDayBar[index];
+   if(dayFirstBar<=0)return false;
+
+   datetime dayStart=DayStart(dayFirstBar);
+   datetime dayEnd=dayStart+86400;
+
+   long leftmost=ChartGetInteger(0,CHART_FIRST_VISIBLE_BAR,0);
+   long visible=ChartGetInteger(0,CHART_VISIBLE_BARS,0);
+   int bars=Bars(_Symbol,_Period);
+   if(leftmost<0 || visible<=0 || bars<=0)return false;
+   if(leftmost>=bars)leftmost=bars-1;
+
+   int rightmost=0;
+   long candidate=leftmost-visible+1;
+   if(candidate>0)rightmost=(int)candidate;
+   if(rightmost>=bars)rightmost=bars-1;
+
+   datetime firstVisibleDayBar=0;
+   for(int shift=(int)leftmost;shift>=rightmost;shift--)
+     {
+      datetime t=iTime(_Symbol,_Period,shift);
+      if(t>=dayStart && t<dayEnd)
+        {
+         firstVisibleDayBar=t;
+         break;
+        }
+     }
+   if(firstVisibleDayBar<=0)return false;
+
+   labelTime=firstVisibleDayBar;
+   int foundShift=iBarShift(_Symbol,_Period,firstVisibleDayBar,true);
+   if(foundShift>rightmost)
+     {
+      datetime padded=iTime(_Symbol,_Period,foundShift-1);
+      if(padded>=dayStart && padded<dayEnd)
+         labelTime=padded;
+     }
    return true;
   }
 
 bool DrawLevel(int index,datetime closingServerTime,double price,string type)
   {
-   // Keep the full-day line, but start at the FIRST REAL CHART BAR of
-   // the broker day rather than inventing a nonexistent midnight bar.
    datetime lineStart=g_firstDayBar[index];
    datetime lineEnd=DayStart(closingServerTime)+86400-1;
    if(closingServerTime<=0 || lineStart<=0 || lineStart>=lineEnd ||
@@ -332,30 +374,34 @@ bool DrawLevel(int index,datetime closingServerTime,double price,string type)
          return false;
         }
      }
+   else
+     {
+      ObjectMove(0,line,0,lineStart,price);
+      ObjectMove(0,line,1,lineEnd,price);
+     }
+
    ObjectSetInteger(0,line,OBJPROP_COLOR,LevelColor(index));
    ObjectSetInteger(0,line,OBJPROP_STYLE,LevelStyle(index));
-   ObjectSetInteger(0,line,OBJPROP_WIDTH,
-                    LevelStyle(index)==STYLE_SOLID?LineWidth:1);
+   ObjectSetInteger(0,line,OBJPROP_WIDTH,LevelStyle(index)==STYLE_SOLID ? LineWidth : 1);
    ObjectSetInteger(0,line,OBJPROP_RAY_LEFT,false);
    ObjectSetInteger(0,line,OBJPROP_RAY_RIGHT,false);
    ObjectSetInteger(0,line,OBJPROP_BACK,false);
    ObjectSetInteger(0,line,OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,line,OBJPROP_HIDDEN,true);
    ObjectSetString(0,line,OBJPROP_TOOLTIP,
-                   StringFormat("H1 %s at %s: %s",type,
+                   StringFormat("H1 %s at %s: %s",
+                                type,
                                 TimeToString(closingServerTime,TIME_DATE|TIME_MINUTES),
                                 DoubleToString(price,_Digits)));
    return true;
   }
 
-// Like 5M Candle 9 AM: label at second REAL chart bar of this broker day.
-// ANCHOR_LEFT_UPPER extends text to the RIGHT and BELOW the level line.
-// This time/price object moves with chart scrolling and zooming.
 bool PositionPriceLabel(const int index)
   {
    string line=g_levelNames[index];
    string label=g_labelNames[index];
    string caption=LevelText(index);
+
    if(!ShowLevelText || caption=="" || ObjectFind(0,line)<0)
      {
       if(ObjectFind(0,label)>=0)
@@ -363,12 +409,17 @@ bool PositionPriceLabel(const int index)
       return false;
      }
 
-   datetime labelTime=g_labelBarTime[index];
-   if(labelTime<=0)return false;
+   datetime labelTime=0;
+   if(!FindVisibleLabelTime(index,labelTime))
+     {
+      if(ObjectFind(0,label)>=0)
+         return ObjectDelete(0,label);
+      return false;
+     }
+
    double levelPrice=ObjectGetDouble(0,line,OBJPROP_PRICE,0);
    bool changed=false;
 
-   // If a former build's screen-fixed label survives, replace its type.
    if(ObjectFind(0,label)>=0 &&
       (ENUM_OBJECT)ObjectGetInteger(0,label,OBJPROP_TYPE)!=OBJ_TEXT)
      {
@@ -390,9 +441,11 @@ bool PositionPriceLabel(const int index)
      {
       datetime previousTime=(datetime)ObjectGetInteger(0,label,OBJPROP_TIME,0);
       double previousPrice=ObjectGetDouble(0,label,OBJPROP_PRICE,0);
+
       if(previousTime!=labelTime || MathAbs(previousPrice-levelPrice)>_Point*0.1)
         {
-         if(!ObjectMove(0,label,0,labelTime,levelPrice))return false;
+         if(!ObjectMove(0,label,0,labelTime,levelPrice))
+            return false;
          changed=true;
         }
      }
@@ -406,24 +459,35 @@ bool PositionPriceLabel(const int index)
    ObjectSetInteger(0,label,OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,label,OBJPROP_HIDDEN,true);
    ObjectSetString(0,label,OBJPROP_TOOLTIP,"\n");
+
    return changed;
   }
 
 bool DrawH1DirectionalLevel(int index,datetime asOf)
   {
-   if(ObjectFind(0,g_levelNames[index])>=0)return false;
    datetime barEnd=CloseTimeInBrokerClock(g_activeDay,ClosingHour(index));
    datetime barOpen=barEnd-PeriodSeconds(PERIOD_H1);
-   if(barEnd<=0 || asOf<barEnd)return false;
+
+   if(barEnd<=0 || asOf<barEnd)
+      return false;
+
    MqlRates h1[];
    int copied=CopyRates(_Symbol,PERIOD_H1,barOpen,barOpen,h1);
-   if(copied!=1 || h1[0].time!=barOpen)return false;
-   if(iBarShift(_Symbol,PERIOD_H1,barOpen,true)<1)return false;
-   if(!ResolveDrawingAnchors(index,barOpen))return false;
+   if(copied!=1 || h1[0].time!=barOpen)
+      return false;
+
+   if(iBarShift(_Symbol,PERIOD_H1,barOpen,true)<1)
+      return false;
+
+   if(!ResolveDrawingAnchors(index,barOpen))
+      return false;
+
    if(h1[0].close>h1[0].open)
       return DrawLevel(index,barEnd,h1[0].high,"bullish HIGH");
+
    if(h1[0].close<h1[0].open)
       return DrawLevel(index,barEnd,h1[0].low,"bearish LOW");
+
    return false; // Doji: no directional line.
   }
 
@@ -444,7 +508,6 @@ void UpdateLevels()
       for(int i=0;i<3;i++)
         {
          g_firstDayBar[i]=0;
-         g_labelBarTime[i]=0;
         }
       changed=true;
      }
@@ -473,7 +536,7 @@ int OnInit()
      }
    CleanLegacyH1Objects();
    // Unique prefix for this running instance. OnDeinit deletes ALL its objects.
-   g_instancePrefix="H1VLevels132_"+IntegerToString(ChartID())+"_"+
+   g_instancePrefix="H1VLevels134_"+IntegerToString(ChartID())+"_"+
                     IntegerToString((long)GetTickCount())+"_";
    for(int i=0;i<3;i++)
      {
