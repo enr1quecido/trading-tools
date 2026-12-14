@@ -1,6 +1,6 @@
 # Session Highs & Lows
 
-Version 1.53 — MetaTrader 5 indicator by Enrique Briceno.
+Version 1.54 — MetaTrader 5 indicator by Enrique Briceno.
 
 Displays the highest and lowest prices of completed, configurable Asia, Europe and USA trading sessions. It is a visual analysis tool and does not execute or manage trades.
 
@@ -8,7 +8,7 @@ Displays the highest and lowest prices of completed, configurable Asia, Europe a
 
 - Calculates session highs and lows from completed M5 candles, regardless of the chart timeframe.
 - Displays historical session levels as horizontal lines ending at the next broker-server midnight after the session end.
-- Places editable text labels below the beginning of each line.
+- Places editable text labels below the leftmost visible part of each line, adjusting to chart scrolling, zooming, resizing and timeframe changes. Labels are hidden when their corresponding levels are outside the visible chart.
 - Supports independent session visibility and colors, configurable line styles and optional BUY/SELL breakout levels.
 - Supports Berlin time, UTC and broker-server time.
 
@@ -56,7 +56,7 @@ Historical lines are drawn back to the session start (clipped to the broker day 
 
 Session times, all six high/low names and each session color can be changed independently in Inputs. The European range diagnostic does not filter out the displayed high/low levels.
 
-The breakout buffer uses the indicator's Forex-style pip convention (ten symbol points for three- or five-digit quotes, one symbol point otherwise). Verify the actual price distance for indices and other non-Forex instruments. The optional breakout labels and European diagnostic status contain fixed default-distance/range wording in v1.53, even if those inputs are changed.
+The breakout buffer uses the indicator's Forex-style pip convention (ten symbol points for three- or five-digit quotes, one symbol point otherwise). Verify the actual price distance for indices and other non-Forex instruments. The optional breakout labels and European diagnostic status contain fixed default-distance/range wording in v1.54, even if those inputs are changed.
 
 ## Timezone and broker settings
 
