@@ -11,7 +11,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.11"
+#property version   "1.14"
 #property description "Shows today's realized net P/L, entries, wins and losses."
 #property indicator_chart_window
 #property indicator_buffers 0
@@ -21,10 +21,11 @@
 input bool InpCurrentSymbolOnly = false; // Count current chart symbol only
 
 //--- Closing orders with a larger net loss count as losing trades.
-//--- Smaller losses (e.g. -3.00 with a 5.00 threshold) are treated
-//--- as break-even for the win/loss counters, not for daily P/L.
+//--- Results within the configured thresholds are treated as break-even
+//--- for the win/loss counters, not for daily P/L.
 input group "Trade classification"
-input double InpStopLossThreshold = 5.0; // Loss threshold (account currency)
+input double InpStopLossThreshold   = 99.0; // Stop Loss threshold (account currency)
+input double InpTakeProfitThreshold = 99.0; // Take Profit threshold (account currency)
 
 enum ENUM_PT_TEXT_POSITION
   {
@@ -36,7 +37,7 @@ input group "Display"
 input ENUM_PT_TEXT_POSITION InpTextPosition = PT_BOTTOM_RIGHT; // Text position
 
 input group "Font appearance"
-input int InpFontSize = 10; // Font size (6-150)
+input int InpFontSize = 9; // Font size (6-150)
 
 input group "Text colors"
 input color InpPositiveProfitColor = clrBlack; // Profit: positive or zero
@@ -45,24 +46,25 @@ input color InpTotalTradesColor    = clrBlack; // Total entries (parentheses)
 input color InpPositiveTradesColor = clrBlack;  // Winning trades
 input color InpNegativeTradesColor = clrOrangeRed;   // Losing trades
 
-//--- Display constants (pixel spacing for independent colored labels).
-#define PT_SEGMENT_COUNT 5
-#define PT_MARGIN_X      16
-#define PT_MARGIN_Y      10
-// Compact, deliberate gaps between separate colored labels.
-#define PT_GAP_PROFIT_ENTRIES  3
-#define PT_GAP_ENTRIES_WINS    4
-#define PT_GAP_WINS_COMMA      0
-#define PT_GAP_COMMA_LOSSES    3
+//--- Four rows with separate title/value labels for independent colors.
+#define PT_ROW_COUNT       4
+#define PT_SEGMENT_COUNT   8
+#define PT_MARGIN_X        16
+#define PT_MARGIN_Y        10
+#define PT_COLUMN_GAP      6  // Pixels between title and numeric value
+#define PT_ROW_GAP         3  // Pixels between displayed rows
 
-//--- Segment indexes.
+//--- Each row has a text label followed by its numeric value.
 enum ENUM_PT_SEGMENT
   {
-   SEG_PROFIT = 0,
-   SEG_ENTRIES,
-   SEG_WINS,
-   SEG_SEPARATOR,
-   SEG_LOSSES
+   SEG_PROFIT_TITLE = 0,
+   SEG_PROFIT_VALUE,
+   SEG_TRADES_TITLE,
+   SEG_TRADES_VALUE,
+   SEG_POSITIVE_TITLE,
+   SEG_POSITIVE_VALUE,
+   SEG_NEGATIVE_TITLE,
+   SEG_NEGATIVE_VALUE
   };
 
 string g_label_names[PT_SEGMENT_COUNT];
@@ -178,7 +180,7 @@ datetime ServerDayStart(const datetime server_time)
   }
 
 //+------------------------------------------------------------------+
-//| Rebuild the five labels at each new broker-server day.           |
+//| Rebuild the eight labels at each new broker-server day.          |
 //| A full cleanup also removes orphan text from earlier versions.  |
 //+------------------------------------------------------------------+
 bool ResetDailyDisplay(const datetime new_day)
@@ -331,10 +333,10 @@ bool CalculateToday(double &profit,int &entries,int &wins,int &losses)
 
    for(int i=0; i<close_order_count; i++)
      {
-      // Classify by the closed order's net result in account currency.
-      // A negative result inside the threshold is treated as break-even
-      // for these counters, but remains included in daily profit.
-      if(close_results[i]>0.0)
+      // Classify each closing order by its net result in account currency.
+      // Results within [-StopLossThreshold, +TakeProfitThreshold] are
+      // break-even for these counters, but still included in daily profit.
+      if(close_results[i]>InpTakeProfitThreshold)
          wins++;
       else if(close_results[i]<-InpStopLossThreshold)
          losses++;
@@ -366,11 +368,13 @@ void ApplyCornerAndAnchor(const string name)
 void UpdateSegment(const string name,
                    const string text,
                    const int x_distance,
+                   const int y_distance,
                    const color text_color,
                    const string font_name)
   {
    ApplyCornerAndAnchor(name);
    ObjectSetInteger(0,name,OBJPROP_XDISTANCE,x_distance);
+   ObjectSetInteger(0,name,OBJPROP_YDISTANCE,y_distance);
    ObjectSetString(0,name,OBJPROP_FONT,font_name);
    ObjectSetInteger(0,name,OBJPROP_FONTSIZE,InpFontSize);
    ObjectSetInteger(0,name,OBJPROP_COLOR,text_color);
@@ -383,7 +387,7 @@ void UpdateSegment(const string name,
 void RefreshDisplay()
   {
    // OnTimer keeps running even if no market ticks arrive. Each day,
-   // remove all five old labels before drawing the new day's values.
+   // remove all old labels before drawing the new day's values.
    const datetime day_start=ServerDayStart(TimeTradeServer());
    if(day_start<=0)
       return;
@@ -404,50 +408,47 @@ void RefreshDisplay()
    string fonts[PT_SEGMENT_COUNT];
    int    widths[PT_SEGMENT_COUNT];
    int    heights[PT_SEGMENT_COUNT];
-   // Pixel gaps after each segment. These are independent of font width.
-   int gap_after[PT_SEGMENT_COUNT];
-   gap_after[SEG_PROFIT]    = PT_GAP_PROFIT_ENTRIES;
-   gap_after[SEG_ENTRIES]   = PT_GAP_ENTRIES_WINS;
-   gap_after[SEG_WINS]      = PT_GAP_WINS_COMMA;
-   gap_after[SEG_SEPARATOR] = PT_GAP_COMMA_LOSSES;
-   gap_after[SEG_LOSSES]    = 0;
 
-   texts[SEG_SEPARATOR] = ",";
-   fonts[SEG_PROFIT]    = "Arial";
-   fonts[SEG_ENTRIES]   = "Arial";
-   fonts[SEG_WINS]      = "Arial Black";
-   fonts[SEG_SEPARATOR] = "Arial";
-   fonts[SEG_LOSSES]    = "Arial Black";
+   // Titles remain neutral; numeric values retain their own input colors.
+   texts[SEG_PROFIT_TITLE]   = "Profit:";
+   texts[SEG_TRADES_TITLE]   = "Trades:";
+   texts[SEG_POSITIVE_TITLE] = "Positive:";
+   texts[SEG_NEGATIVE_TITLE] = "Negative:";
+
+   for(int i=0; i<PT_SEGMENT_COUNT; i++)
+     {
+      colors[i]=clrBlack;
+      fonts[i]="Arial";
+     }
+
+   fonts[SEG_POSITIVE_VALUE]="Arial";
+   fonts[SEG_NEGATIVE_VALUE]="Arial Black";
 
    if(CalculateToday(profit,entries,wins,losses))
      {
-      texts[SEG_PROFIT]  = FormatWholeNumber(profit);
-      texts[SEG_ENTRIES] = "("+IntegerToString(entries)+")";
-      texts[SEG_WINS]    = IntegerToString(wins);
-      texts[SEG_LOSSES]  = IntegerToString(losses);
+      texts[SEG_PROFIT_VALUE]   = FormatWholeNumber(profit);
+      texts[SEG_TRADES_VALUE]   = IntegerToString(entries);
+      texts[SEG_POSITIVE_VALUE] = IntegerToString(wins);
+      texts[SEG_NEGATIVE_VALUE] = IntegerToString(losses);
 
-      // Bold negative profit gives readable contrast even at 10 pt.
-      fonts[SEG_PROFIT]     = (profit<0.0 ? "Arial Black" : "Arial");
-      colors[SEG_PROFIT]    = (profit<0.0 ? InpNegativeProfitColor : InpPositiveProfitColor);
-      colors[SEG_ENTRIES]   = InpTotalTradesColor;
-      colors[SEG_WINS]      = InpPositiveTradesColor;
-      colors[SEG_SEPARATOR] = InpTotalTradesColor;
-      colors[SEG_LOSSES]    = InpNegativeTradesColor;
+      fonts[SEG_PROFIT_VALUE]     = (profit<0.0 ? "Arial Black" : "Arial");
+      colors[SEG_PROFIT_VALUE]    = (profit<0.0 ? InpNegativeProfitColor : InpPositiveProfitColor);
+      colors[SEG_TRADES_VALUE]    = InpTotalTradesColor;
+      colors[SEG_POSITIVE_VALUE]  = InpPositiveTradesColor;
+      colors[SEG_NEGATIVE_VALUE]  = InpNegativeTradesColor;
       g_error_reported=false;
      }
    else
      {
-      texts[SEG_PROFIT]  = "N/A";
-      texts[SEG_ENTRIES] = "(N/A)";
-      texts[SEG_WINS]    = "N/A";
-      texts[SEG_LOSSES]  = "N/A";
+      texts[SEG_PROFIT_VALUE]   = "N/A";
+      texts[SEG_TRADES_VALUE]   = "N/A";
+      texts[SEG_POSITIVE_VALUE] = "N/A";
+      texts[SEG_NEGATIVE_VALUE] = "N/A";
 
-      fonts[SEG_PROFIT]     = "Arial";
-      colors[SEG_PROFIT]    = InpPositiveProfitColor;
-      colors[SEG_ENTRIES]   = InpTotalTradesColor;
-      colors[SEG_WINS]      = InpPositiveTradesColor;
-      colors[SEG_SEPARATOR] = InpTotalTradesColor;
-      colors[SEG_LOSSES]    = InpNegativeTradesColor;
+      colors[SEG_PROFIT_VALUE]   = InpPositiveProfitColor;
+      colors[SEG_TRADES_VALUE]   = InpTotalTradesColor;
+      colors[SEG_POSITIVE_VALUE] = InpPositiveTradesColor;
+      colors[SEG_NEGATIVE_VALUE] = InpNegativeTradesColor;
 
       if(!g_error_reported)
         {
@@ -456,6 +457,10 @@ void RefreshDisplay()
         }
      }
 
+   int maximum_title_width=0;
+   int maximum_value_width=0;
+   int row_height=0;
+
    for(int i=0; i<PT_SEGMENT_COUNT; i++)
      {
       if(!MeasureText(fonts[i],InpFontSize,texts[i],widths[i],heights[i]))
@@ -463,29 +468,41 @@ void RefreshDisplay()
          widths[i]=MathMax(StringLen(texts[i])*InpFontSize,1);
          heights[i]=InpFontSize;
         }
+
+      if(i%2==0)
+         maximum_title_width=MathMax(maximum_title_width,widths[i]);
+      else
+         maximum_value_width=MathMax(maximum_value_width,widths[i]);
+
+      row_height=MathMax(row_height,heights[i]);
      }
 
-   if(InpTextPosition==PT_BOTTOM_RIGHT)
+   const int row_step=row_height+PT_ROW_GAP;
+
+   // Top-to-bottom order: Profit, Trades, Positive, Negative.
+   // Align the titles and values into two columns. For bottom-right,
+   // anchor the whole two-column block 16 pixels from the right edge.
+   for(int row=0; row<PT_ROW_COUNT; row++)
      {
-      int running=PT_MARGIN_X;
-      for(int i=PT_SEGMENT_COUNT-1; i>=0; i--)
+      const int title_index=row*2;
+      const int value_index=title_index+1;
+      const int y_distance=PT_MARGIN_Y+(PT_ROW_COUNT-1-row)*row_step;
+      int title_x=PT_MARGIN_X;
+      int value_x=PT_MARGIN_X+maximum_title_width+PT_COLUMN_GAP;
+
+      if(InpTextPosition==PT_BOTTOM_RIGHT)
         {
-         UpdateSegment(g_label_names[i],texts[i],running,colors[i],fonts[i]);
-         running+=widths[i];
-         if(i>0)
-            running+=gap_after[i-1];
+         // Distances are measured from the right-hand chart edge.
+         // Adjust for each text's measured width so columns line up.
+         value_x=PT_MARGIN_X+maximum_value_width-widths[value_index];
+         title_x=PT_MARGIN_X+maximum_value_width+PT_COLUMN_GAP
+                 +maximum_title_width-widths[title_index];
         }
-     }
-   else
-     {
-      int running=PT_MARGIN_X;
-      for(int i=0; i<PT_SEGMENT_COUNT; i++)
-        {
-         UpdateSegment(g_label_names[i],texts[i],running,colors[i],fonts[i]);
-         running+=widths[i];
-         if(i<PT_SEGMENT_COUNT-1)
-            running+=gap_after[i];
-        }
+
+      UpdateSegment(g_label_names[title_index],texts[title_index],
+                    title_x,y_distance,colors[title_index],fonts[title_index]);
+      UpdateSegment(g_label_names[value_index],texts[value_index],
+                    value_x,y_distance,colors[value_index],fonts[value_index]);
      }
 
    ChartRedraw(0);
@@ -508,16 +525,25 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
      }
 
+   if(InpTakeProfitThreshold<0.0)
+     {
+      Print("Profit & Trades: Take Profit threshold cannot be negative.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+
    // Remove any surviving old labels on this chart, including those
    // created before MT5 changed the chart identifier.
    RemoveLegacyLabels();
    g_display_day=0;
 
-   g_label_names[SEG_PROFIT]    = BuildObjectName("Profit");
-   g_label_names[SEG_ENTRIES]   = BuildObjectName("Entries");
-   g_label_names[SEG_WINS]      = BuildObjectName("Wins");
-   g_label_names[SEG_SEPARATOR] = BuildObjectName("Separator");
-   g_label_names[SEG_LOSSES]    = BuildObjectName("Losses");
+   g_label_names[SEG_PROFIT_TITLE]   = BuildObjectName("ProfitTitle");
+   g_label_names[SEG_PROFIT_VALUE]   = BuildObjectName("ProfitValue");
+   g_label_names[SEG_TRADES_TITLE]   = BuildObjectName("TradesTitle");
+   g_label_names[SEG_TRADES_VALUE]   = BuildObjectName("TradesValue");
+   g_label_names[SEG_POSITIVE_TITLE] = BuildObjectName("PositiveTitle");
+   g_label_names[SEG_POSITIVE_VALUE] = BuildObjectName("PositiveValue");
+   g_label_names[SEG_NEGATIVE_TITLE] = BuildObjectName("NegativeTitle");
+   g_label_names[SEG_NEGATIVE_VALUE] = BuildObjectName("NegativeValue");
 
    if(!EventSetTimer(5))
      {
