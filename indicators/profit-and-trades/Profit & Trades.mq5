@@ -11,7 +11,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link      "https://github.com/enr1quecido/trading-tools"
-#property version   "1.09"
+#property version   "1.11"
 #property description "Shows today's realized net P/L, entries, wins and losses."
 #property indicator_chart_window
 #property indicator_buffers 0
@@ -19,6 +19,12 @@
 
 //--- Account-wide totals by default. When enabled, use the chart symbol.
 input bool InpCurrentSymbolOnly = false; // Count current chart symbol only
+
+//--- Closing orders with a larger net loss count as losing trades.
+//--- Smaller losses (e.g. -3.00 with a 5.00 threshold) are treated
+//--- as break-even for the win/loss counters, not for daily P/L.
+input group "Trade classification"
+input double InpStopLossThreshold = 5.0; // Loss threshold (account currency)
 
 enum ENUM_PT_TEXT_POSITION
   {
@@ -61,6 +67,8 @@ enum ENUM_PT_SEGMENT
 
 string g_label_names[PT_SEGMENT_COUNT];
 bool   g_error_reported=false;
+//--- Active broker-server calendar day; 0 means the display needs rebuilding.
+datetime g_display_day=0;
 
 //+------------------------------------------------------------------+
 //| Format a whole monetary amount with comma thousands separators.  |
@@ -93,12 +101,13 @@ string BuildObjectName(const string suffix)
   }
 
 //+------------------------------------------------------------------+
-//| Remove leftover labels created by earlier indicator versions.   |
-//| Only touches this indicator's labels on the main chart.         |
+//| Remove ALL older Profit & Trades labels from this chart.        |
+//| Do not use ChartID in the cleanup prefix: after an MT5 restart   |
+//| orphaned objects may still contain a previous chart identifier. |
 //+------------------------------------------------------------------+
 void RemoveLegacyLabels()
   {
-   ObjectsDeleteAll(0,LabelPrefix(),0,OBJ_LABEL);
+   ObjectsDeleteAll(0,"ProfitTrades_",0,OBJ_LABEL);
   }
 
 //+------------------------------------------------------------------+
@@ -151,15 +160,54 @@ bool CreateLabel(const string name)
   }
 
 //+------------------------------------------------------------------+
-//| Delete all labels.                                               |
+//| Return midnight of a broker-server calendar day.                 |
 //+------------------------------------------------------------------+
-void DeleteLabels()
+datetime ServerDayStart(const datetime server_time)
   {
+   if(server_time<=0)
+      return 0;
+
+   MqlDateTime date_parts;
+   if(!TimeToStruct(server_time,date_parts))
+      return 0;
+
+   date_parts.hour=0;
+   date_parts.min=0;
+   date_parts.sec=0;
+   return StructToTime(date_parts);
+  }
+
+//+------------------------------------------------------------------+
+//| Rebuild the five labels at each new broker-server day.           |
+//| A full cleanup also removes orphan text from earlier versions.  |
+//+------------------------------------------------------------------+
+bool ResetDailyDisplay(const datetime new_day)
+  {
+   const bool day_changed=(g_display_day!=0 && new_day!=g_display_day);
+
+   // Synchronous cleanup avoids stale text being painted over new text.
+   RemoveLegacyLabels();
+
    for(int i=0; i<PT_SEGMENT_COUNT; i++)
      {
-      if(g_label_names[i]!="")
-         ObjectDelete(0,g_label_names[i]);
+      if(!CreateLabel(g_label_names[i]))
+        {
+         Print("Profit & Trades: Failed to recreate label ",
+               g_label_names[i],". Error ",GetLastError());
+         RemoveLegacyLabels();
+         g_display_day=0;
+         return false;
+        }
      }
+
+   g_display_day=new_day;
+   g_error_reported=false;
+
+   if(day_changed)
+      Print("Profit & Trades: daily display reset for ",
+            TimeToString(new_day,TIME_DATE)," (broker server date).");
+
+   return true;
   }
 
 //+------------------------------------------------------------------+
@@ -176,14 +224,9 @@ bool CalculateToday(double &profit,int &entries,int &wins,int &losses)
    if(now<=0)
       return false;
 
-   MqlDateTime date_parts;
-   if(!TimeToStruct(now,date_parts))
+   const datetime day_start=ServerDayStart(now);
+   if(day_start<=0)
       return false;
-
-   date_parts.hour=0;
-   date_parts.min=0;
-   date_parts.sec=0;
-   const datetime day_start=StructToTime(date_parts);
 
    ResetLastError();
    if(!HistorySelect(day_start,now))
@@ -288,9 +331,12 @@ bool CalculateToday(double &profit,int &entries,int &wins,int &losses)
 
    for(int i=0; i<close_order_count; i++)
      {
+      // Classify by the closed order's net result in account currency.
+      // A negative result inside the threshold is treated as break-even
+      // for these counters, but remains included in daily profit.
       if(close_results[i]>0.0)
          wins++;
-      else if(close_results[i]<0.0)
+      else if(close_results[i]<-InpStopLossThreshold)
          losses++;
      }
 
@@ -336,6 +382,18 @@ void UpdateSegment(const string name,
 //+------------------------------------------------------------------+
 void RefreshDisplay()
   {
+   // OnTimer keeps running even if no market ticks arrive. Each day,
+   // remove all five old labels before drawing the new day's values.
+   const datetime day_start=ServerDayStart(TimeTradeServer());
+   if(day_start<=0)
+      return;
+
+   if(day_start!=g_display_day)
+     {
+      if(!ResetDailyDisplay(day_start))
+         return;
+     }
+
    double profit=0.0;
    int entries=0;
    int wins=0;
@@ -444,9 +502,16 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
      }
 
-   // Version 1.00-1.03 used different object names. Clear orphan labels
-   // before creating the current 5-segment display. One copy per chart.
+   if(InpStopLossThreshold<0.0)
+     {
+      Print("Profit & Trades: Stop Loss threshold cannot be negative.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+
+   // Remove any surviving old labels on this chart, including those
+   // created before MT5 changed the chart identifier.
    RemoveLegacyLabels();
+   g_display_day=0;
 
    g_label_names[SEG_PROFIT]    = BuildObjectName("Profit");
    g_label_names[SEG_ENTRIES]   = BuildObjectName("Entries");
@@ -454,20 +519,10 @@ int OnInit()
    g_label_names[SEG_SEPARATOR] = BuildObjectName("Separator");
    g_label_names[SEG_LOSSES]    = BuildObjectName("Losses");
 
-   for(int i=0; i<PT_SEGMENT_COUNT; i++)
-     {
-      if(!CreateLabel(g_label_names[i]))
-        {
-         Print("Profit & Trades: Failed to create label ",g_label_names[i],". Error ",GetLastError());
-         DeleteLabels();
-         return INIT_FAILED;
-        }
-     }
-
    if(!EventSetTimer(5))
      {
       Print("Profit & Trades: Failed to start timer. Error ",GetLastError());
-      DeleteLabels();
+      RemoveLegacyLabels();
       return INIT_FAILED;
      }
 
@@ -500,7 +555,8 @@ int OnCalculate(const int rates_total,
 void OnDeinit(const int reason)
   {
    EventKillTimer();
-   DeleteLabels();
+   // Remove all own chart labels, even if an older build left some.
+   RemoveLegacyLabels();
    ChartRedraw(0);
   }
 //+------------------------------------------------------------------+
