@@ -1,69 +1,70 @@
 # Profit & Trades
 
-**Version 1.11** — MetaTrader 5 indicator by Enrique Briceno.
+**Version 1.14** — MetaTrader 5 indicator by Enrique Briceno.
 
-Displays the current trading day's **realized profit or loss**, **number of entries**, **winning closes**, and **losing closes** on the main chart. It is an informational tool: it does **not** open, close, or manage trades.
+Displays today's **realized profit/loss**, **number of entry orders**, and the number of **positive** and **negative** closing orders. The indicator shows the values directly on an MT5 chart; it does **not** open, close or manage trades.
 
 ## Display
 
-Example:
+Example (figures are illustrative):
 
 ```text
--2,207 (11) 2,9
+Profit:    -2,207
+Trades:        11
+Positive:       2
+Negative:       9
 ```
 
-| Part | Meaning | Default color |
-| --- | --- | --- |
-| `-2,207` | Today's realized net P/L (rounded to whole account-currency units) | OrangeRed when negative; black when zero or positive |
-| `(11)` | Entry orders placed today | Black |
-| `2` | Profitable closing orders today | Black |
-| `9` | Losing closing orders exceeding the configurable loss threshold | OrangeRed |
+The layout has four rows, aligned in two columns. The default position is **bottom-right**; bottom-left is also available. Positive counts use regular Arial, while negative counts and a negative profit amount are emphasized with Arial Black.
 
-The trade counts are not necessarily equal: entries are **opening orders**, while wins and losses are based on **closing orders**. For example, some entries may still be open, or positions opened previously may close today. Closing orders at zero or with a small negative result within the configured loss threshold are excluded from both the winning and losing counts (classified as break-even for these counters). Their realized amounts still affect daily profit.
+The colors are adjustable. By default, negative profit and negative trades are **OrangeRed**; positive profit, entry count and positive trades are **black**.
 
-## Default inputs
+## Inputs
 
 | Input | Default | Description |
 | --- | --- | --- |
 | Count current chart symbol only | `false` | `false`: all instruments on the trading account; `true`: only the chart symbol |
-| Stop Loss threshold | `5.0` | In account currency. Only a net closing-order result **strictly below** `-5.0` counts as a loss. Must be nonnegative. |
-| Text position | Bottom right | Choose bottom right or bottom left |
-| Font size | `10` | Valid range: 6–150 |
+| Stop Loss threshold | `99.0` | Account-currency units. A closing order counts as negative only when its net result is **strictly below** `-99.0`. |
+| Take Profit threshold | `99.0` | Account-currency units. A closing order counts as positive only when its net result is **strictly above** `99.0`. |
+| Text position | Bottom right | Bottom right or bottom left |
+| Font size | `9` | Size in points; supported range: 6–150 |
 | Positive profit color | `clrBlack` | Profit is zero or higher |
 | Negative profit color | `clrOrangeRed` | Profit is below zero |
-| Total trades color | `clrBlack` | Entry count in parentheses (and separator) |
-| Positive trades color | `clrBlack` | Winning closing-order count |
-| Negative trades color | `clrOrangeRed` | Losing closing-order count |
+| Total trades color | `clrBlack` | Number of entries |
+| Positive trades color | `clrBlack` | Positive closing-order count |
+| Negative trades color | `clrOrangeRed` | Negative closing-order count |
 
-The display uses Arial and Arial Black for emphasized values. It refreshes every **5 seconds** via an MT5 timer, even when no new market tick arrives. On each new broker-server calendar day, it rebuilds its chart labels to avoid overlaps with the prior day's values.
+Both thresholds must be nonnegative and may be changed independently. They are **monetary classification thresholds**, not broker Stop Loss/Take Profit orders.
 
-## How the calculations work
+With the default values, a closing result of `+120` counts as positive and `-120` counts as negative; results from `-99` through `+99` (inclusive) count as **break-even for the positive/negative counters**. These results still contribute to daily profit.
 
-- **Trading day:** From **00:00 broker server time** to the current server time. This is not necessarily midnight in your local time zone or the reset time of a prop-firm risk limit.
-- **Profit:** Sums realized profit/loss, swap, commissions, and fees from trade deals recorded today. For account-wide mode, certain separately posted commission deals are also included. Deposits, withdrawals, and floating P/L on open positions are excluded.
-- **Entries:** Counts each distinct entry order once, including reversal entry events. Multiple fills of the same order count as one entry.
-- **Wins / losses:** Groups closing deals by closing order and checks the net result. A result **above zero** counts as a win; a result **strictly below the negative Stop Loss threshold** counts as a loss; the rest count as break-even for these counters. With the default threshold of 5 account-currency units, `-3`, `-5` and `0` do not count as losses, but `-6` does. Partial closes submitted as separate orders can count separately. This is classification by monetary result, **not confirmation that a broker Stop Loss order was triggered**.
-- **Scope:** By default, totals reflect the **whole account**, even when the indicator is attached to one instrument's chart. Set *Count current chart symbol only* to `true` for chart-symbol totals.
+## How it works
 
-Because commissions may be posted separately or on entry, the displayed daily profit and the win/loss classification may not attribute every cost to the same closing order.
+- **Daily period:** From **00:00 broker-server time** to the current server time. This may differ from local midnight or a prop-firm risk-limit reset time.
+- **Profit:** Sums realized profit/loss, swap, commissions and fees from trade deals recorded today. When reporting the whole account, certain separately posted commission deals are also included. Deposits, withdrawals and open-position floating P/L are excluded. The amount is displayed rounded to whole account-currency units.
+- **Trades:** Counts distinct entry orders placed today, including reversal entry events. Multiple fills of the same entry order are counted once.
+- **Positive / Negative:** Groups closing deals by closing order and compares the net result with the configured thresholds. A closing order at either threshold is classified as break-even. Separate partial-closing orders can count separately.
+- **Scope:** By default, all instruments in the trading account are included, regardless of the symbol on the chart.
+- **Refresh / reset:** An MT5 timer refreshes the display every **5 seconds**, even when there are no new market ticks. When the broker-server date changes, the indicator rebuilds its eight chart-label objects and clears older `ProfitTrades_` labels.
+
+Because a broker may post commissions separately or on entry, the overall daily result and the result attributed to each closing order can differ.
 
 ## Installation
 
 1. Download [Profit & Trades.mq5](Profit%20%26%20Trades.mq5).
-2. In MetaTrader 5 desktop, select **File > Open Data Folder**.
-3. Open `MQL5/Indicators` and copy the `.mq5` file there.
+2. In MT5 desktop, choose **File > Open Data Folder** and navigate to `MQL5/Indicators`.
+3. Copy the `.mq5` file into that folder.
 4. Open it in **MetaEditor 5** and press **F7** to compile.
 5. In MT5, refresh **Navigator > Indicators** and attach **Profit & Trades** to a chart.
-6. Adjust the settings under the indicator's **Inputs** tab.
+6. Open the **Inputs** tab to configure the thresholds, position, size and colors.
 
-If replacing an earlier version, remove the old indicator from the chart before attaching the new one.
+When updating an existing installation, remove the old indicator from the chart before attaching the new version.
 
-## Limitations and troubleshooting
+## Limitations
 
-- **Daily reset:** The history query uses broker-server midnight. v1.11 rebuilds the five chart labels when the server date changes, and clears old `ProfitTrades_` chart labels during initialization and removal. If old text still appears, remove the indicator, inspect chart objects with **Ctrl+B**, and check for orphaned labels. Test the behavior over a date change in MT5.
-- **No trading-risk enforcement:** The values are for display only. Do not rely on them to enforce FTMO or other prop-firm limits.
-- **History availability:** The results depend on account history returned by your broker and the broker's way of recording deals, fees, and partial fills.
-- **Testing:** Verify the displayed results against MT5's **History** tab for your broker and account type.
+This is an informational display, **not a risk-control system**. Do not rely on it to enforce FTMO or other prop-firm limits. Results depend on the broker's deal history, commission posting and treatment of partial fills. Verify the values against MT5's **History** tab for your account.
+
+If any labels remain after removal, open the chart's objects list with **Ctrl+B** and inspect orphaned objects starting with `ProfitTrades_`.
 
 ## License
 
