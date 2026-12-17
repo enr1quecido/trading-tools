@@ -5,13 +5,13 @@
 //| License: MIT                                                             |
 //| Native chart indicator. No trade requests or external libraries.         |
 //| FTMO 2-Step USD/EUR accounts, GER40.cash, intraday.                      |
-//| v1.08: account-specific profiles and scalable risk limits.               |
+//| v1.10: allocate remaining daily budget across planned entries.           |
 //| Preserves daily budget and four-loss/EUR threshold controls.             |
 //| UNCOMPILED / UNTESTED IN MT5: validate on demo before relying on.        |
 //+--------------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link "https://github.com/enr1quecido/trading-tools"
-#property version "1.08"
+#property version "1.10"
 #property indicator_chart_window
 #property indicator_buffers 1
 #property indicator_plots 1
@@ -854,7 +854,7 @@ void UpdateDisplay()
       g_profile.max_losses,g_profile.threshold_eur,g_profile.reserve_pct);
    if(g_profile_report!=profile_report)
    {
-      Print("FTMO Risk & Volume v1.08: ",profile_report);
+      Print("FTMO Risk & Volume v1.10: ",profile_report);
       g_profile_report=profile_report;
    }
    {
@@ -862,7 +862,7 @@ void UpdateDisplay()
                                    TimeToString(start,TIME_DATE|TIME_SECONDS),plan.trades,plan.losers,g_currency,plan.gross_losses)+loss_report;
       if(g_last_loss_report!=details)
       {
-         Print("FTMO Risk & Volume v1.08: daily loss audit",details);
+         Print("FTMO Risk & Volume v1.10: daily loss audit",details);
          g_last_loss_report=details;
       }
       if(plan.losers>=g_profile.max_losses)
@@ -877,8 +877,9 @@ void UpdateDisplay()
    if(plan.budget<=0 || model_now<=0)
       { ShowStatus("Risk cap zero / target reached",false); return; }
    double remaining=MathMax(0.0,plan.budget-plan.gross_losses);
-   double per_trade=MathFloor(plan.budget/plan.planned);
-   // No profit replenishment or redistribution of unused entry allocations.
+   // Every realized loss reduces the allowance for ALL planned entries.
+   // Wins do not restore consumed budget; keep the original planned divisor.
+   double per_trade=MathFloor(remaining/plan.planned);
    double allowance=MathMin(remaining,MathMin(per_trade,MathFloor(model_now/plan.planned)));
    // Personal reserve above both official equity floors.
    allowance=MathMin(allowance,equity-g_equity_floor-g_reserve);
@@ -907,6 +908,42 @@ void UpdateDisplay()
    RedrawIfChanged();
 }
 
+// Poll for changes frequently; avoid a full history scan on every tick.
+void RefreshDisplayIfNeeded()
+{
+   static bool sampled=false;
+   static bool last_connected=false;
+   static long last_login=0;
+   static string last_server="";
+   static int last_positions=-1,last_orders=-1;
+   static double last_balance=0.0,last_equity=0.0;
+   static ulong last_refresh=0,fast_until=0;
+   const ulong now=GetTickCount64();
+   const bool connected=(bool)TerminalInfoInteger(TERMINAL_CONNECTED);
+   const long login=AccountInfoInteger(ACCOUNT_LOGIN);
+   const string server=AccountInfoString(ACCOUNT_SERVER);
+   const int positions=PositionsTotal();
+   const int orders=OrdersTotal();
+   const double balance=AccountInfoDouble(ACCOUNT_BALANCE);
+   const double equity=AccountInfoDouble(ACCOUNT_EQUITY);
+   const bool flat=(positions==0 && orders==0);
+   const bool changed=(!sampled || connected!=last_connected ||
+      login!=last_login || server!=last_server ||
+      positions!=last_positions || orders!=last_orders ||
+      balance!=last_balance || (flat && equity!=last_equity));
+   if(changed) fast_until=now+5000;
+   sampled=true;
+   last_connected=connected; last_login=login; last_server=server;
+   last_positions=positions; last_orders=orders;
+   last_balance=balance; last_equity=equity;
+   const ulong elapsed=now-last_refresh;
+   const bool retry=(flat && connected && now<fast_until &&
+      StringFind(g_last_status,"WARNING")==0 && elapsed>=200);
+   if(!changed && elapsed<1000 && !retry) return;
+   last_refresh=now;
+   UpdateDisplay();
+}
+
 int OnInit()
 {
    g_sl[0]=InpStopLoss1; g_sl[1]=InpStopLoss2;
@@ -920,22 +957,23 @@ int OnInit()
    if(!PlotIndexSetInteger(0,PLOT_SHOW_DATA,false)) return INIT_FAILED;
    // Use the default filename as short name to avoid duplicated names.
    // Keep the version in the source properties and Experts log only.
-   if(!EventSetTimer(1)) return INIT_FAILED;
+   if(!EventSetMillisecondTimer(100)) return INIT_FAILED;
    g_active=true;
-   Print("FTMO Risk & Volume v1.08 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
-   UpdateDisplay();
+   Print("FTMO Risk & Volume v1.10 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
+   RefreshDisplayIfNeeded();
    return INIT_SUCCEEDED;
 }
-// Required custom-indicator handler; all work is performed by the timer.
+// Check account changes on incoming ticks as well as the timer.
 int OnCalculate(const int rates_total,const int prev_calculated,
                 const int begin,const double &price[])
 {
    if(prev_calculated==0) ArrayInitialize(g_hidden,EMPTY_VALUE);
    else if(rates_total>prev_calculated)
       for(int i=prev_calculated;i<rates_total;i++) g_hidden[i]=EMPTY_VALUE;
+   if(g_active) RefreshDisplayIfNeeded();
    return rates_total;
 }
-void OnTimer() { UpdateDisplay(); }
+void OnTimer() { RefreshDisplayIfNeeded(); }
 void OnDeinit(const int reason)
 {
    EventKillTimer();
