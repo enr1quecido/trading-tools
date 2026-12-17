@@ -671,7 +671,7 @@ bool CheckLegacy(const int day,const DayInfo &info,string &why)
    return true;
 }
 // Returns a locked plan, creating it once from the verified midnight balance.
-// Existing files never get recalculated, even when FX, margin or P/L changes.
+// The saved plan locks the midnight balance and phase budget; live lots are recalculated.
 bool LoadOrCreatePlan(const int day,const datetime now,const DayInfo &info,const double balance,
                       const double equity,const int positions,const int orders,DailyPlan &p,string &why)
 {
@@ -693,7 +693,7 @@ bool LoadOrCreatePlan(const int day,const datetime now,const DayInfo &info,const
       {
          RiskMarket m;
          if(!ReadMarket(now,info.observed_cost_per_lot,m,why)) { if(why=="") why="Market unavailable"; return false; }
-         double allowance=MathFloor(candidate.budget/candidate.divisor);
+         double allowance=InitialEntryRisk(candidate);
          // Reference plan at the start-of-day balance, not margin already
          // consumed by an existing trade or pending order. Live margin is
          // still checked separately for diagnostics; never place orders here.
@@ -959,6 +959,8 @@ void UpdateDisplay()
       if(!MarkBreach(day,p,why)) { ShowUnavailable(why); return; }
       status="NO NEW ENTRY: equity loss limit reached";
    }
+   if(status=="" && fresh_equity+MONEY_TOL<equity)
+      status="NO NEW ENTRY: equity changed during sizing; refreshing";
    if(status!="") { lot1=0; lot5=0; allowance=0; }
    ShowDynamic(p,info,fresh_equity,allowance,lot1,lot5,digits,status);
 }
