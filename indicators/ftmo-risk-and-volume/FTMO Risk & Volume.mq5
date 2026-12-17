@@ -1,89 +1,54 @@
 //+--------------------------------------------------------------------------+
 //| FTMO Risk & Volume.mq5                                                   |
 //| Author: Enrique Briceno                                                  |
-//| Copyright (c) 2026 Enrique Briceno                                       |
-//| License: MIT                                                             |
-//| Native chart indicator. No trade requests or external libraries.         |
-//| FTMO 2-Step USD/EUR accounts, GER40.cash, intraday.                      |
-//| v1.08: account-specific profiles and scalable risk limits.               |
-//| Preserves daily budget and four-loss/EUR threshold controls.             |
+//| Copyright (c) 2026 Enrique Briceno | License: MIT                        |
+//| v1.13: two black labels; allow initial daily plan during an open trade. |
+//| Native indicator; no orders, external libraries or automated protection. |
 //| UNCOMPILED / UNTESTED IN MT5: validate on demo before relying on.        |
 //+--------------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link "https://github.com/enr1quecido/trading-tools"
-#property version "1.08"
+#property version "1.13"
 #property indicator_chart_window
 #property indicator_buffers 1
 #property indicator_plots 1
 #property indicator_type1 DRAW_NONE
 #property indicator_label1 ""
 #property strict
-#property description "FTMO 2-Step USD/EUR risk and lot estimate for GER40.cash. No trade execution."
+#property description "FTMO 2-Step fixed daily DAX volume (M1/M5), with log-only safety diagnostics. No trade execution."
 
 enum FTMOPhase { Challenge=0, Verification=1, Funded=2 };
-input ENUM_BASE_CORNER InpLabelPosition = CORNER_LEFT_LOWER; // Label position
-input double InpStopLoss1 = 15.0;                           // SL 1 (DAX points)
-input double InpStopLoss2 = 20.0;                           // SL 2 (DAX points)
-input double InpStopLoss3 = 25.0;                           // SL 3 (DAX points)
-input double InpStopLoss4 = 30.0;                           // SL 4 (DAX points)
+input ENUM_BASE_CORNER InpLabelPosition=CORNER_LEFT_LOWER; // Label position
 input group "Account risk profile (save once per account)"
-input long InpSettingsAccountLogin = 0;                    // Save settings for account login (0 = load saved)
-input double InpInitialAccountSize = 100000.0;              // Initial account size (account currency)
-input double InpSafetyReservePercent = 0.50;               // Safety reserve (% of initial size)
-input FTMOPhase InpPhase = Challenge;                       // FTMO phase
-input int InpPlannedDailyTrades = 4;                        // Planned daily trades
-input int InpMaxDailyStopLosses = 4;                       // Maximum daily Stop Losses
-input double InpStopLossThresholdEUR = 100.0;              // Stop Loss threshold (EUR)
-input bool InpMatchSheetVolumeRounding = true;             // Round down to 0.10 lots (sheet)
+input long InpSettingsAccountLogin=0;            // Save settings for account login (0 = load saved)
+input double InpInitialAccountSize=100000.0;      // Initial account size (account currency)
+input double InpSafetyReservePercent=0.50;        // Safety reserve (% of initial size)
+input FTMOPhase InpPhase=Challenge;               // FTMO phase
+input int InpMaxDailyStopLosses=4;                // Maximum qualifying losses / budget divisor
+input double InpStopLossThresholdEUR=100.0;       // Strict loss threshold (EUR)
 input group "Trading cost allowance (account currency)"
-input double InpRoundTripCostsPerLot = 0.0;                 // Commission + fees, account currency/lot
-input double InpExtraSlippagePoints = 0.0;                  // Extra adverse execution distance (DAX pts)
+input double InpRoundTripCostsPerLot=0.0;          // Commission + fees per lot
+input double InpExtraSlippagePoints=0.0;          // Extra adverse execution distance (DAX pts)
 
-const string RISK_SYMBOL = "GER40.cash";
-const string PREFIX = "FTMO_RV_IND_";
-// Derived from the verified original funding, never the live balance.
-double g_initial=0.0, g_equity_floor=0.0, g_daily_limit=0.0, g_reserve=0.0;
-string g_currency="";
-const int PROFILE_MAGIC=26012108;
+const string RISK_SYMBOL="GER40.cash", PREFIX="FTMO_RV_IND_";
+const double M1_SL=20.0, M5_SL=40.0, MONEY_TOL=0.011;
+const int PROFILE_MAGIC=26012108, LEGACY_MAGIC=26012101, PLAN_MAGIC=26012111;
+// Keep the exact v1.10 profile layout; existing account files remain readable.
 struct AccountProfile
 {
    int magic;
    long login;
-   int currency_code; // 1 USD, 2 EUR
+   int currency_code;
    double initial;
    double reserve_pct;
    int phase;
-   int planned;
+   int planned; // legacy field; no longer used for sizing
    int max_losses;
    double threshold_eur;
    double fees_per_lot;
    double slippage;
 };
-AccountProfile g_profile;
-bool g_profile_saved=false;
-string g_profile_identity="";
-string g_profile_report="";
-const int STATE_MAGIC = 26012101;
-const double MONEY_TOL = 0.011;
-
-struct DayTrade
-{
-   ulong position_id;
-   ulong entry_order;
-   datetime closed_at;
-   double entered;
-   double exited;
-   double net;
-};
-struct DayInfo
-{
-   double start_balance;
-   double gross_losses;
-   double observed_cost_per_lot;
-   int trades;
-   int losers;
-};
-struct DailyState
+struct LegacyState
 {
    int magic;
    int day;
@@ -95,54 +60,88 @@ struct DailyState
    int trades;
    int losers;
 };
-
-string g_last_status = "";
-string g_last_loss_report = "";
-string g_eur_usd_symbol = "";
-bool g_eur_usd_inverse = false;
-const int SL_ROWS = 4;
-double g_sl[4];
-double g_hidden[]; // Invisible buffer; only chart labels are displayed.
-bool g_dirty=false;
-bool g_active=false;
-
-// Exact sheet B17 model, scaled by the original account size. Whole account-currency units.
-double ModelBudget(const double balance, const FTMOPhase phase)
+struct DailyPlan
 {
-   double total_room = MathMax(0.0, balance-g_equity_floor);
-   double usable = MathMax(0.0, total_room-g_reserve);
-   double cap = MathMin(g_daily_limit-g_reserve, usable);
-   if(phase == Funded)
-      return MathFloor(MathMax(0.0, MathMin(cap, MathMin(0.10*total_room, 0.01*g_initial))));
-   double target = NormalizeDouble(g_initial*(phase == Challenge ? 1.10 : 1.05),2);
-   if(balance >= target) return 0.0;
-   cap = MathMin(cap, g_initial*(phase == Challenge ? 0.02 : 0.015));
-   cap = MathMin(cap, (0.02*g_initial/(0.10*g_initial-g_reserve))*usable);
-   cap = MathMin(cap, MathMax(0.0015*g_initial, 1.5*(target-balance)));
-   return MathFloor(MathMax(0.0, cap));
-}
+   int magic,day,phase,divisor;
+   double start_balance,budget,threshold,initial,reserve,fees,slippage;
+   double point_value,estimated_cost,lot_m1,lot_m5,volume_step;
+   long locked_at;
+   int trades,losers,breached;
+   double gross_losses;
+};
+struct DealRow
+{
+   ulong ticket,position_id,order;
+   long time_msc,entry;
+   double volume,net;
+};
+struct DayTrade
+{
+   ulong position_id,entry_order;
+   long close_msc;
+   double entered,exited,net,day_pnl_at_close;
+};
+struct DayInfo
+{
+   double start_balance,realized_pnl,gross_losses,lowest_realized_pnl,observed_cost_per_lot;
+   int trades,losers;
+};
+struct RiskMarket
+{
+   double bid,ask,tick_size,point,min_volume,max_volume,step;
+   double margin_free,cost_per_lot,stop_distance,loss_per_price_unit,margin_per_lot;
+   int volume_digits;
+};
+AccountProfile g_profile;
+double g_initial=0,g_equity_floor=0,g_daily_limit=0,g_reserve=0;
+string g_currency="",g_profile_identity="",g_eur_usd_symbol="";
+string g_last_status="",g_last_loss_report="",g_profile_report="";
+bool g_profile_saved=false,g_eur_usd_inverse=false,g_active=false,g_dirty=false;
+double g_hidden[];
 
 bool ValidNumber(const double n) { return MathIsValidNumber(n); }
 
-// UTC calendar helpers. FTMO MT5 uses US DST (GMT+2/GMT+3),
-// while FTMO loss-limit reset follows Prague/Berlin (EU DST).
+// Original sheet risk model; unchanged from v1.10.
+double ModelBudget(const double balance,const FTMOPhase phase)
+{
+   double total_room=MathMax(0.0,balance-g_equity_floor);
+   double usable=MathMax(0.0,total_room-g_reserve);
+   double cap=MathMin(g_daily_limit-g_reserve,usable);
+   if(phase==Funded)
+      return MathFloor(MathMax(0.0,MathMin(cap,MathMin(0.10*total_room,0.01*g_initial))));
+   double target=NormalizeDouble(g_initial*(phase==Challenge ? 1.10 : 1.05),2);
+   if(balance>=target) return 0.0;
+   cap=MathMin(cap,g_initial*(phase==Challenge ? 0.02 : 0.015));
+   cap=MathMin(cap,(0.02*g_initial/(0.10*g_initial-g_reserve))*usable);
+   cap=MathMin(cap,MathMax(0.0015*g_initial,1.5*(target-balance)));
+   return MathFloor(MathMax(0.0,cap));
+}
+double SafetyFloor(const DailyPlan &p)
+{
+   return MathMax(p.start_balance-p.budget,
+          MathMax(g_equity_floor+g_reserve,p.start_balance-g_daily_limit+g_reserve));
+}
+bool TargetReached(const double balance)
+{
+   if(g_profile.phase==Funded) return false;
+   double target=NormalizeDouble(g_initial*(g_profile.phase==Challenge ? 1.10 : 1.05),2);
+   return balance>=target;
+}
+
+// Prague/Berlin midnight; preserve the existing FTMO server-clock checks.
 datetime DateAt(const int year,const int month,const int day,const int hour)
 {
-   MqlDateTime d; ZeroMemory(d);
-   d.year=year; d.mon=month; d.day=day; d.hour=hour;
+   MqlDateTime d; ZeroMemory(d); d.year=year; d.mon=month; d.day=day; d.hour=hour;
    return StructToTime(d);
 }
 datetime FirstSunday(const int year,const int month,const int hour)
 {
-   datetime d=DateAt(year,month,1,hour);
-   MqlDateTime s; TimeToStruct(d,s);
+   datetime d=DateAt(year,month,1,hour); MqlDateTime s; TimeToStruct(d,s);
    return d+(datetime)((7-s.day_of_week)%7)*86400;
 }
 datetime LastSunday(const int year,const int month,const int hour)
 {
-   // Only March and October (both 31 days) are used here.
-   datetime d=DateAt(year,month,31,hour);
-   MqlDateTime s; TimeToStruct(d,s);
+   datetime d=DateAt(year,month,31,hour); MqlDateTime s; TimeToStruct(d,s);
    return d-(datetime)s.day_of_week*86400;
 }
 int PragueOffset(const datetime utc)
@@ -153,51 +152,123 @@ int PragueOffset(const datetime utc)
 int ServerOffset(const datetime utc)
 {
    MqlDateTime d; TimeToStruct(utc,d);
-   datetime start=FirstSunday(d.year,3,7)+7*86400;
-   datetime end=FirstSunday(d.year,11,6);
+   datetime start=FirstSunday(d.year,3,7)+7*86400,end=FirstSunday(d.year,11,6);
    return (utc>=start && utc<end) ? 10800 : 7200;
 }
 bool GetTradingDay(datetime &server_now,datetime &server_start,int &day,string &why)
 {
    if(MQLInfoInteger(MQL_TESTER)) { why="Live/demo terminal required"; return false; }
    if(!TerminalInfoInteger(TERMINAL_CONNECTED)) { why="Disconnected"; return false; }
-   datetime utc=TimeGMT();
-   server_now=TimeTradeServer();
-   if(utc<=0 || server_now<=0 || TimeCurrent()<=0)
-      { why="Clock unavailable"; return false; }
+   datetime utc=TimeGMT(); server_now=TimeTradeServer();
+   if(utc<=0 || server_now<=0 || TimeCurrent()<=0) { why="Clock unavailable"; return false; }
    if(MathAbs((double)(server_now-utc-ServerOffset(utc)))>90.0 ||
       MathAbs((double)(server_now-TimeCurrent()))>60.0)
       { why="Check FTMO server / Windows clock"; return false; }
    MqlDateTime local;
-   if(!TimeToStruct(utc+PragueOffset(utc),local))
-      { why="Clock conversion failed"; return false; }
-   if(local.day_of_week==0 || local.day_of_week==6)
-      { why="Weekend"; return false; }
+   if(!TimeToStruct(utc+PragueOffset(utc),local)) { why="Clock conversion failed"; return false; }
+   if(local.day_of_week==0 || local.day_of_week==6) { why="Weekend"; return false; }
    day=local.year*10000+local.mon*100+local.day;
-   datetime local_midnight=DateAt(local.year,local.mon,local.day,0);
-   // Weekday midnight cannot coincide with the Sunday DST transitions.
-   datetime utc_midnight=local_midnight-PragueOffset(utc);
+   datetime utc_midnight=DateAt(local.year,local.mon,local.day,0)-PragueOffset(utc);
    server_start=utc_midnight+ServerOffset(utc_midnight);
    if(server_start>server_now) { why="Invalid daily reset"; return false; }
    return true;
 }
 
+// Account profile: same key and binary layout as v1.10. Old daily state
+// remains untouched. Fixed-volume plans have a separate versioned file.
+string AccountKey()
+{
+   string server=AccountInfoString(ACCOUNT_SERVER); uint hash=2166136261;
+   for(int i=0;i<StringLen(server);i++) hash=(uint)((hash^(uint)StringGetCharacter(server,i))*16777619);
+   return "FTMO_RV_"+IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN))+"_"+StringFormat("%08X",hash);
+}
+string ProfileFile() { return AccountKey()+"_profile.bin"; }
+string LegacyFile(const int day) { return AccountKey()+"_"+IntegerToString(day)+".bin"; }
+string PlanFile(const int day) { return AccountKey()+"_"+IntegerToString(day)+"_fixed_v111.bin"; }
+int CurrencyCode() { return g_currency=="USD" ? 1 : (g_currency=="EUR" ? 2 : 0); }
+bool ValidProfile(const AccountProfile &p)
+{
+   return p.magic==PROFILE_MAGIC && p.login==AccountInfoInteger(ACCOUNT_LOGIN) &&
+      p.currency_code==CurrencyCode() && p.currency_code>0 &&
+      ValidNumber(p.initial) && p.initial>=100 && ValidNumber(p.reserve_pct) &&
+      p.reserve_pct>=0 && p.reserve_pct<5 && p.phase>=0 && p.phase<=2 &&
+      p.planned>=1 && p.max_losses>=1 && ValidNumber(p.threshold_eur) && p.threshold_eur>=0 &&
+      ValidNumber(p.fees_per_lot) && p.fees_per_lot>=0 && ValidNumber(p.slippage) && p.slippage>=0;
+}
+void InputProfile(AccountProfile &p)
+{
+   ZeroMemory(p); p.magic=PROFILE_MAGIC; p.login=AccountInfoInteger(ACCOUNT_LOGIN);
+   p.currency_code=CurrencyCode(); p.initial=InpInitialAccountSize;
+   p.reserve_pct=InpSafetyReservePercent; p.phase=(int)InpPhase;
+   p.planned=InpMaxDailyStopLosses; p.max_losses=InpMaxDailyStopLosses;
+   p.threshold_eur=InpStopLossThresholdEUR; p.fees_per_lot=InpRoundTripCostsPerLot;
+   p.slippage=InpExtraSlippagePoints;
+}
+bool SameProfile(const AccountProfile &a,const AccountProfile &b)
+{
+   // Legacy planned entry count is intentionally ignored.
+   return a.initial==b.initial && a.reserve_pct==b.reserve_pct && a.phase==b.phase &&
+      a.max_losses==b.max_losses && a.threshold_eur==b.threshold_eur &&
+      a.fees_per_lot==b.fees_per_lot && a.slippage==b.slippage;
+}
+bool ReadProfile(AccountProfile &p,string &why)
+{
+   int h=FileOpen(ProfileFile(),FILE_READ|FILE_BIN|FILE_COMMON);
+   if(h==INVALID_HANDLE) { why="Account settings unavailable"; return false; }
+   bool ok=(FileSize(h)==sizeof(p) && FileReadStruct(h,p)==sizeof(p) && ValidProfile(p));
+   FileClose(h); if(!ok) why="Account profile invalid"; return ok;
+}
+bool ResolveProfile(const int day,bool &save_needed,string &why)
+{
+   string identity=AccountKey();
+   if(identity!=g_profile_identity)
+   {
+      g_profile_identity=identity; g_profile_saved=false; g_eur_usd_symbol="";
+      g_eur_usd_inverse=false; g_last_loss_report=""; g_profile_report="";
+   }
+   save_needed=false; bool exists=FileIsExist(ProfileFile(),FILE_COMMON);
+   AccountProfile saved;
+   if(exists && !ReadProfile(saved,why)) return false;
+   bool apply=(InpSettingsAccountLogin==AccountInfoInteger(ACCOUNT_LOGIN) && !g_profile_saved);
+   if(apply)
+   {
+      InputProfile(g_profile);
+      if(!ValidProfile(g_profile)) { why="Invalid account risk inputs"; return false; }
+      if(exists && !SameProfile(saved,g_profile) &&
+         (FileIsExist(PlanFile(day),FILE_COMMON) || FileIsExist(LegacyFile(day),FILE_COMMON)))
+         { why="Profile locked today; load saved settings"; return false; }
+      save_needed=(!exists || !SameProfile(saved,g_profile));
+      if(!save_needed) g_profile_saved=true;
+      else if(exists && !SameProfile(saved,g_profile)) g_profile.planned=saved.planned; // retain legacy value
+   }
+   else if(exists) g_profile=saved;
+   else { why="Set save login to "+IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)); return false; }
+   g_initial=g_profile.initial; g_equity_floor=NormalizeDouble(.90*g_initial,2);
+   g_daily_limit=NormalizeDouble(.05*g_initial,2); g_reserve=NormalizeDouble(g_initial*g_profile.reserve_pct/100.0,2);
+   if(g_reserve>=g_daily_limit) { why="Reserve exceeds daily limit"; return false; }
+   return true;
+}
+bool SaveProfile(string &why)
+{
+   if(AccountKey()!=g_profile_identity || !ValidProfile(g_profile)) { why="Account changed"; return false; }
+   int h=FileOpen(ProfileFile(),FILE_READ|FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(h==INVALID_HANDLE) { why="Account profile write unavailable"; return false; }
+   bool ok=FileSeek(h,0,SEEK_SET) && FileWriteStruct(h,g_profile)==sizeof(g_profile);
+   FileFlush(h); ok=ok && FileSize(h)==sizeof(g_profile); FileClose(h);
+   if(!ok) { why="Account profile write failed"; return false; }
+   g_profile_saved=true; return true;
+}
+
 bool ReadDealMoney(const ulong ticket,double &net,double &cost)
 {
    double p,c,s,f;
-   if(!HistoryDealGetDouble(ticket,DEAL_PROFIT,p) ||
-      !HistoryDealGetDouble(ticket,DEAL_COMMISSION,c) ||
-      !HistoryDealGetDouble(ticket,DEAL_SWAP,s) ||
-      !HistoryDealGetDouble(ticket,DEAL_FEE,f)) return false;
-   net=p+c+s+f;
-   cost=MathMax(0.0,-c)+MathMax(0.0,-f);
+   if(!HistoryDealGetDouble(ticket,DEAL_PROFIT,p) || !HistoryDealGetDouble(ticket,DEAL_COMMISSION,c) ||
+      !HistoryDealGetDouble(ticket,DEAL_SWAP,s) || !HistoryDealGetDouble(ticket,DEAL_FEE,f)) return false;
+   net=p+c+s+f; cost=MathMax(0.0,-c)+MathMax(0.0,-f);
    return ValidNumber(net) && ValidNumber(cost);
 }
-
-// Convert the USD net loss at the position close using the broker's
-// EUR/USD (or USD/EUR) M1 opening quote for that minute. This is a
-// stable historical FX estimate, not the current exchange rate.
-// A missing historical quote must not silently undercount Stop Losses.
+// Historical EUR conversion only for losing positions whose final close
+// leaves the realized day P/L negative. Missing FX data fails closed.
 bool HistoricalLossEUR(const double account_loss,const datetime closed_at,double &eur_loss)
 {
    if(g_currency=="EUR") { eur_loss=NormalizeDouble(account_loss,2); return ValidNumber(eur_loss) && eur_loss>=0; }
@@ -206,73 +277,53 @@ bool HistoricalLossEUR(const double account_loss,const datetime closed_at,double
    {
       for(int pass=0;pass<2 && g_eur_usd_symbol=="";pass++)
       {
-         bool selected=(pass==0);
-         int count=SymbolsTotal(selected);
+         bool selected=(pass==0); int count=SymbolsTotal(selected);
          for(int i=0;i<count;i++)
          {
             string sym=SymbolName(i,selected);
-            string base=SymbolInfoString(sym,SYMBOL_CURRENCY_BASE);
-            string quote=SymbolInfoString(sym,SYMBOL_CURRENCY_PROFIT);
-            bool direct=(base=="EUR" && quote=="USD");
-            bool inverse=(base=="USD" && quote=="EUR");
+            string base=SymbolInfoString(sym,SYMBOL_CURRENCY_BASE),quote=SymbolInfoString(sym,SYMBOL_CURRENCY_PROFIT);
+            bool direct=(base=="EUR" && quote=="USD"),inverse=(base=="USD" && quote=="EUR");
             if(!direct && !inverse) continue;
             long mode;
             if(!SymbolInfoInteger(sym,SYMBOL_TRADE_CALC_MODE,mode) ||
-               (mode!=SYMBOL_CALC_MODE_FOREX && mode!=SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE))
-               continue;
+               (mode!=SYMBOL_CALC_MODE_FOREX && mode!=SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE)) continue;
             if(!SymbolSelect(sym,true)) continue;
-            g_eur_usd_symbol=sym;
-            g_eur_usd_inverse=inverse;
-            break;
+            g_eur_usd_symbol=sym; g_eur_usd_inverse=inverse; break;
          }
       }
    }
    if(g_eur_usd_symbol=="" || closed_at<=0) return false;
-   datetime minute=(datetime)(((long)closed_at/60)*60);
-   MqlRates rates[1];
-   if(CopyRates(g_eur_usd_symbol,PERIOD_M1,minute,1,rates)!=1 ||
-      rates[0].time!=minute || !ValidNumber(rates[0].open) || rates[0].open<=0)
-      return false;
+   datetime minute=(datetime)(((long)closed_at/60)*60); MqlRates rates[1];
+   if(CopyRates(g_eur_usd_symbol,PERIOD_M1,minute,1,rates)!=1 || rates[0].time!=minute ||
+      !ValidNumber(rates[0].open) || rates[0].open<=0) return false;
    eur_loss=NormalizeDouble(g_eur_usd_inverse ? account_loss*rates[0].open : account_loss/rates[0].open,2);
    return ValidNumber(eur_loss) && eur_loss>=0;
 }
-
-// Account-wide reconciliation. Only complete intraday positions are
-// supported. Overnight closures, reversals, multiple entries in one
-// position, and non-trading cash changes today deliberately fail closed.
+// Full account reconciliation, then process today's deals in actual execution
+// order. Partial exits are grouped by position; a loss counts only on final
+// closure. Day P/L at that instant includes cash from earlier partial exits
+// and entry charges. No overnight positions, scale-ins or reversals supported.
 bool ReadDayHistory(const datetime from,const datetime now,const double balance,
                     DayInfo &info,string &why,string &loss_report)
 {
-   ZeroMemory(info);
-   loss_report="";
+   ZeroMemory(info); loss_report="";
    if(!HistorySelect(0,now+60)) { why="History unavailable"; return false; }
-   int n=HistoryDealsTotal();
-   if(n<1) { why="Funding history missing"; return false; }
-   DayTrade trades[];
-   double all_cash=0.0, today_cash=0.0;
-   bool funding_found=false;
+   int n=HistoryDealsTotal(); if(n<1) { why="Funding history missing"; return false; }
+   DealRow rows[]; double all_cash=0.0,today_cash=0.0; bool funding_found=false;
    for(int i=0;i<n;i++)
    {
-      ulong t=HistoryDealGetTicket(i);
-      long type, when;
-      double net,cost;
-      if(t==0 || !HistoryDealGetInteger(t,DEAL_TYPE,type) ||
-         !HistoryDealGetInteger(t,DEAL_TIME,when) || !ReadDealMoney(t,net,cost) ||
-         when<=0 || when>now+5)
+      ulong t=HistoryDealGetTicket(i); long type,when; double net,cost;
+      if(t==0 || !HistoryDealGetInteger(t,DEAL_TYPE,type) || !HistoryDealGetInteger(t,DEAL_TIME,when) ||
+         !ReadDealMoney(t,net,cost) || when<=0 || when>now+5)
          { why="Incomplete deal history"; return false; }
       if(i==0)
       {
          if(type!=DEAL_TYPE_BALANCE || MathAbs(net-g_initial)>MONEY_TOL)
             { why="Initial funding / profile mismatch"; return false; }
-         funding_found=true;
-         all_cash+=net;
-         // On the first trading day FTMO uses initial capital, not zero.
-         continue;
+         funding_found=true; all_cash+=net; continue;
       }
-      if(type==DEAL_TYPE_CREDIT)
-         { why="Credit operations unsupported"; return false; }
-      all_cash+=net;
-      bool market=(type==DEAL_TYPE_BUY || type==DEAL_TYPE_SELL);
+      if(type==DEAL_TYPE_CREDIT) { why="Credit operations unsupported"; return false; }
+      all_cash+=net; bool market=(type==DEAL_TYPE_BUY || type==DEAL_TYPE_SELL);
       if(market)
       {
          double vol;
@@ -282,277 +333,124 @@ bool ReadDayHistory(const datetime from,const datetime now,const double balance,
             info.observed_cost_per_lot=MathMax(info.observed_cost_per_lot,2.0*cost/vol);
       }
       if(when<from) continue;
-      today_cash+=net;
       if(!market) { why="Cash adjustment / separate fee today"; return false; }
-      long id,entry,order;
-      double volume;
+      today_cash+=net; long id,entry,order,msc; double vol;
       if(!HistoryDealGetInteger(t,DEAL_POSITION_ID,id) || id<=0 ||
-         !HistoryDealGetInteger(t,DEAL_ENTRY,entry) ||
-         !HistoryDealGetInteger(t,DEAL_ORDER,order) || order<=0 ||
-         !HistoryDealGetDouble(t,DEAL_VOLUME,volume))
+         !HistoryDealGetInteger(t,DEAL_ENTRY,entry) || !HistoryDealGetInteger(t,DEAL_ORDER,order) || order<=0 ||
+         !HistoryDealGetInteger(t,DEAL_TIME_MSC,msc) || msc<=0 ||
+         !HistoryDealGetDouble(t,DEAL_VOLUME,vol) || !ValidNumber(vol) || vol<=0)
          { why="Position history incomplete"; return false; }
-      int j=-1;
-      for(int k=0;k<ArraySize(trades);k++)
-         if(trades[k].position_id==(ulong)id) { j=k; break; }
-      if(j<0)
-      {
-         if(entry!=DEAL_ENTRY_IN) { why="Overnight or missing entry"; return false; }
-         j=ArraySize(trades);
-         if(ArrayResize(trades,j+1)!=j+1) { why="History memory error"; return false; }
-         ZeroMemory(trades[j]);
-         trades[j].position_id=(ulong)id;
-         trades[j].entry_order=(ulong)order;
-      }
-      if(entry==DEAL_ENTRY_IN)
-      {
-         if(trades[j].entry_order!=(ulong)order || trades[j].exited>0.0)
-            { why="Multiple entries / scale-in"; return false; }
-         trades[j].entered+=volume;
-      }
-      else if(entry==DEAL_ENTRY_OUT || entry==DEAL_ENTRY_OUT_BY)
-      {
-         trades[j].exited+=volume;
-         if(when>(long)trades[j].closed_at) trades[j].closed_at=(datetime)when;
-         if(trades[j].exited>trades[j].entered+1e-7)
-            { why="Exit volume mismatch"; return false; }
-      }
-      else { why="Reversal unsupported"; return false; }
-      trades[j].net+=net;
+      int j=ArraySize(rows); if(ArrayResize(rows,j+1)!=j+1) { why="History memory error"; return false; }
+      rows[j].ticket=t; rows[j].position_id=(ulong)id; rows[j].order=(ulong)order;
+      rows[j].time_msc=msc; rows[j].entry=entry; rows[j].volume=vol; rows[j].net=net;
    }
    if(!funding_found || !ValidNumber(all_cash) || MathAbs(all_cash-balance)>MONEY_TOL)
       { why="History / balance mismatch"; return false; }
    info.start_balance=NormalizeDouble(balance-today_cash,2);
-   if(!ValidNumber(info.start_balance) || info.start_balance<=0.0)
-      { why="Midnight balance unavailable"; return false; }
+   if(!ValidNumber(info.start_balance) || info.start_balance<=0) { why="Midnight balance unavailable"; return false; }
+   // Sort by millisecond execution time, then deal ticket for ties.
+   for(int i=1;i<ArraySize(rows);i++)
+   {
+      DealRow key=rows[i]; int j=i-1;
+      while(j>=0)
+      {
+         if(rows[j].time_msc<key.time_msc || (rows[j].time_msc==key.time_msc && rows[j].ticket<=key.ticket)) break;
+         rows[j+1]=rows[j]; j--;
+      }
+      rows[j+1]=key;
+   }
+   DayTrade trades[]; double running=0;
+   for(int i=0;i<ArraySize(rows);i++)
+   {
+      DealRow d=rows[i]; running+=d.net;
+      info.lowest_realized_pnl=MathMin(info.lowest_realized_pnl,NormalizeDouble(running,2));
+      int j=-1;
+      for(int k=0;k<ArraySize(trades);k++) if(trades[k].position_id==d.position_id) { j=k; break; }
+      if(j<0)
+      {
+         if(d.entry!=DEAL_ENTRY_IN) { why="Overnight or missing entry"; return false; }
+         j=ArraySize(trades); if(ArrayResize(trades,j+1)!=j+1) { why="History memory error"; return false; }
+         ZeroMemory(trades[j]); trades[j].position_id=d.position_id; trades[j].entry_order=d.order;
+      }
+      if(d.entry==DEAL_ENTRY_IN)
+      {
+         if(trades[j].entry_order!=d.order || trades[j].exited>0) { why="Multiple entries / scale-in"; return false; }
+         trades[j].entered+=d.volume;
+      }
+      else if(d.entry==DEAL_ENTRY_OUT || d.entry==DEAL_ENTRY_OUT_BY)
+      {
+         if(trades[j].close_msc>0) { why="Extra exit after closure"; return false; }
+         trades[j].exited+=d.volume;
+         if(trades[j].exited>trades[j].entered+1e-7) { why="Exit volume mismatch"; return false; }
+         if(MathAbs(trades[j].entered-trades[j].exited)<=1e-7)
+         {
+            trades[j].close_msc=d.time_msc;
+            trades[j].day_pnl_at_close=NormalizeDouble(running,2);
+         }
+      }
+      else { why="Reversal unsupported"; return false; }
+      trades[j].net+=d.net;
+   }
+   info.realized_pnl=NormalizeDouble(running,2);
+   // Reconcile unfinished intraday positions against the live position list.
+   // A still-open position is not a completed trade or a rule-B loss.
+   int matched_open=0;
+   const int live_count=PositionsTotal();
    for(int j=0;j<ArraySize(trades);j++)
    {
-      if(trades[j].entered<=0 || MathAbs(trades[j].entered-trades[j].exited)>1e-7)
+      double outstanding=trades[j].entered-trades[j].exited;
+      if(trades[j].entered<=0 || outstanding<-1e-7)
          { why="Position not fully reconciled"; return false; }
-      info.trades++;
-      // Every negative net result consumes the monetary risk budget.
-      // Only a loss strictly above the EUR threshold counts as an SL.
-      double pnl=NormalizeDouble(trades[j].net,2);
-      if(pnl<0.0)
+      if(outstanding>1e-7)
       {
-         info.gross_losses-=pnl;
-         double eur_loss;
-         if(!HistoricalLossEUR(-pnl,trades[j].closed_at,eur_loss))
-            { why="EUR/USD history unavailable"; return false; }
-         bool is_sl=(eur_loss>g_profile.threshold_eur);
-         if(is_sl) info.losers++;
-         loss_report+=StringFormat("\nPosition %I64u | closed %s | net %s %.2f | loss EUR %.2f | %s",
-                                   trades[j].position_id,
-                                   TimeToString(trades[j].closed_at,TIME_DATE|TIME_SECONDS),
-                                   g_currency,pnl,eur_loss,(is_sl ? "SL" : "Below/equal threshold"));
+         bool matched=false;
+         for(int k=0;k<live_count;k++)
+         {
+            ulong ticket=PositionGetTicket(k);
+            if(ticket==0) { why="Open position list changed"; return false; }
+            long identifier; double live_volume;
+            if(!PositionGetInteger(POSITION_IDENTIFIER,identifier) ||
+               !PositionGetDouble(POSITION_VOLUME,live_volume))
+               { why="Open position data unavailable"; return false; }
+            if((ulong)identifier!=trades[j].position_id) continue;
+            if(!ValidNumber(live_volume) || MathAbs(live_volume-outstanding)>1e-7 || trades[j].close_msc>0)
+               { why="Open position volume mismatch"; return false; }
+            matched=true; matched_open++; break;
+         }
+         if(!matched) { why="Open position history mismatch"; return false; }
+         continue;
       }
+      if(trades[j].close_msc<=0) { why="Position closure missing"; return false; }
+      info.trades++; double pnl=NormalizeDouble(trades[j].net,2);
+      if(pnl>=0) continue;
+      info.gross_losses-=pnl;
+      datetime closed=(datetime)(trades[j].close_msc/1000);
+      if(trades[j].day_pnl_at_close>=0)
+      {
+         loss_report+=StringFormat("\nPosition %I64u | %s %.2f | day %.2f | not counted: day nonnegative",
+             trades[j].position_id,g_currency,pnl,trades[j].day_pnl_at_close);
+         continue;
+      }
+      double eur_loss;
+      if(!HistoricalLossEUR(-pnl,closed,eur_loss)) { why="EUR/USD history unavailable"; return false; }
+      bool qualifies=(eur_loss>g_profile.threshold_eur); if(qualifies) info.losers++;
+      loss_report+=StringFormat("\nPosition %I64u | closed %s | %s %.2f | day %.2f | EUR %.2f | %s",
+          trades[j].position_id,TimeToString(closed,TIME_DATE|TIME_SECONDS),g_currency,pnl,
+          trades[j].day_pnl_at_close,eur_loss,(qualifies ? "SL (rule B)" : "Below/equal threshold"));
    }
+   if(matched_open!=live_count || PositionsTotal()!=live_count)
+      { why="Open position history mismatch / overnight position"; return false; }
    info.gross_losses=NormalizeDouble(info.gross_losses,2);
    return true;
 }
 
-// Separate immutable daily plan per account/server/date. Common folder
-// persists across restarts/timeframes and shares state across terminals
-// on this PC. No share flags: file opens exclusively while updating.
-string AccountKey()
-{
-   string server=AccountInfoString(ACCOUNT_SERVER);
-   uint hash=2166136261;
-   for(int i=0;i<StringLen(server);i++)
-      hash=(uint)((hash^(uint)StringGetCharacter(server,i))*16777619);
-   return "FTMO_RV_"+IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN))+"_"+
-          StringFormat("%08X",hash);
-}
-string StateFile(const int day)
-{
-   return AccountKey()+"_"+IntegerToString(day)+".bin";
-}
-string ProfileFile()
-{
-   return AccountKey()+"_profile.bin";
-}
-int CurrencyCode()
-{
-   if(g_currency=="USD") return 1;
-   if(g_currency=="EUR") return 2;
-   return 0;
-}
-bool ValidProfile(const AccountProfile &p)
-{
-   return p.magic==PROFILE_MAGIC && p.login==AccountInfoInteger(ACCOUNT_LOGIN) &&
-          p.currency_code==CurrencyCode() && p.currency_code>0 &&
-          ValidNumber(p.initial) && p.initial>=100 &&
-          ValidNumber(p.reserve_pct) && p.reserve_pct>=0 && p.reserve_pct<5 &&
-          p.phase>=0 && p.phase<=2 && p.planned>=1 && p.max_losses>=1 &&
-          ValidNumber(p.threshold_eur) && p.threshold_eur>=0 &&
-          ValidNumber(p.fees_per_lot) && p.fees_per_lot>=0 &&
-          ValidNumber(p.slippage) && p.slippage>=0;
-}
-void InputProfile(AccountProfile &p)
-{
-   ZeroMemory(p);
-   p.magic=PROFILE_MAGIC; p.login=AccountInfoInteger(ACCOUNT_LOGIN);
-   p.currency_code=CurrencyCode(); p.initial=InpInitialAccountSize;
-   p.reserve_pct=InpSafetyReservePercent; p.phase=(int)InpPhase;
-   p.planned=InpPlannedDailyTrades; p.max_losses=InpMaxDailyStopLosses;
-   p.threshold_eur=InpStopLossThresholdEUR; p.fees_per_lot=InpRoundTripCostsPerLot;
-   p.slippage=InpExtraSlippagePoints;
-}
-bool ReadProfile(AccountProfile &p,string &why)
-{
-   int h=FileOpen(ProfileFile(),FILE_READ|FILE_BIN|FILE_COMMON);
-   if(h==INVALID_HANDLE) { why="Account settings unavailable"; return false; }
-   bool ok=(FileSize(h)==sizeof(p) && FileReadStruct(h,p)==sizeof(p) && ValidProfile(p));
-   FileClose(h);
-   if(!ok) why="Account profile invalid";
-   return ok;
-}
-bool SameProfile(const AccountProfile &a,const AccountProfile &b)
-{
-   return a.initial==b.initial && a.reserve_pct==b.reserve_pct && a.phase==b.phase &&
-          a.planned==b.planned && a.max_losses==b.max_losses &&
-          a.threshold_eur==b.threshold_eur && a.fees_per_lot==b.fees_per_lot &&
-          a.slippage==b.slippage;
-}
-// Explicit login gates profile writes. A chart carrying inputs for a
-// different account can only load the active account's saved profile.
-bool ResolveProfile(const int day,bool &save_needed,string &why)
-{
-   string identity=AccountKey();
-   if(identity!=g_profile_identity)
-   {
-      g_profile_identity=identity; g_profile_saved=false;
-      g_eur_usd_symbol=""; g_eur_usd_inverse=false;
-      g_last_loss_report=""; g_profile_report="";
-   }
-   save_needed=false;
-   bool exists=FileIsExist(ProfileFile(),FILE_COMMON);
-   AccountProfile saved;
-   if(exists && !ReadProfile(saved,why)) return false;
-   bool apply=(InpSettingsAccountLogin==AccountInfoInteger(ACCOUNT_LOGIN) && !g_profile_saved);
-   if(apply)
-   {
-      InputProfile(g_profile);
-      if(!ValidProfile(g_profile)) { why="Invalid account risk inputs"; return false; }
-      if(exists && !SameProfile(saved,g_profile) && FileIsExist(StateFile(day),FILE_COMMON))
-      {
-         // Preserve the locked morning settings. Do not silently loosen
-         // or reset the daily plan when a profile is edited intraday.
-         why="Profile locked today; load saved settings"; return false;
-      }
-      save_needed=(!exists || !SameProfile(saved,g_profile));
-      if(!save_needed) g_profile_saved=true;
-   }
-   else if(exists) g_profile=saved;
-   else
-   {
-      why="Set save login to "+IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN));
-      return false;
-   }
-   g_initial=g_profile.initial;
-   g_equity_floor=NormalizeDouble(0.90*g_initial,2);
-   g_daily_limit=NormalizeDouble(0.05*g_initial,2);
-   g_reserve=NormalizeDouble(g_initial*g_profile.reserve_pct/100.0,2);
-   if(g_reserve>=g_daily_limit) { why="Reserve exceeds daily limit"; return false; }
-   return true;
-}
-bool SaveProfile(string &why)
-{
-   if(AccountKey()!=g_profile_identity || !ValidProfile(g_profile))
-      { why="Account changed; refreshing"; return false; }
-   int h=FileOpen(ProfileFile(),FILE_READ|FILE_WRITE|FILE_BIN|FILE_COMMON);
-   if(h==INVALID_HANDLE) { why="Account profile write unavailable"; return false; }
-   bool ok=FileSeek(h,0,SEEK_SET) && FileWriteStruct(h,g_profile)==sizeof(g_profile);
-   FileFlush(h);
-   ok=ok && FileSize(h)==sizeof(g_profile);
-   FileClose(h);
-   if(!ok) { why="Account profile write failed"; return false; }
-   g_profile_saved=true;
-   return true;
-}
-bool WriteState(const int handle,DailyState &state)
-{
-   if(!FileSeek(handle,0,SEEK_SET)) return false;
-   if(FileWriteStruct(handle,state)!=sizeof(state)) return false;
-   FileFlush(handle);
-   return FileSize(handle)==sizeof(state);
-}
-bool LoadDailyPlan(const int day,const DayInfo &info,DailyState &state,string &why)
-{
-   string path=StateFile(day);
-   bool exists=FileIsExist(path,FILE_COMMON);
-   int h=FileOpen(path,FILE_READ|FILE_WRITE|FILE_BIN|FILE_COMMON);
-   if(h==INVALID_HANDLE) { why="Daily state unavailable"; return false; }
-   bool ok=false, changed=false;
-   if(FileSize(h)==0 && !exists)
-   {
-      // ReadDayHistory has already reconciled all cash movements with
-      // the live balance and verified today's fully closed positions.
-      // For a first installation mid-session, reconstruct the budget
-      // from midnight balance, never from the current balance. Lock
-      // the selected phase and planned count as the original day plan.
-      ZeroMemory(state);
-      state.magic=STATE_MAGIC; state.day=day;
-      state.phase=g_profile.phase; state.planned=g_profile.planned;
-      state.start_balance=info.start_balance;
-      state.budget=ModelBudget(info.start_balance,(FTMOPhase)g_profile.phase);
-      // Preserve ALL already incurred losses and completed trades.
-      state.gross_losses=info.gross_losses;
-      state.trades=info.trades;
-      state.losers=info.losers;
-      changed=true; ok=true;
-   }
-   else if(FileSize(h)==sizeof(state) &&
-           FileReadStruct(h,state)==sizeof(state))
-   {
-      if(state.magic!=STATE_MAGIC || state.day!=day || state.planned<1 ||
-         state.phase<0 || state.phase>2 || !ValidNumber(state.start_balance) ||
-         !ValidNumber(state.budget) || !ValidNumber(state.gross_losses) ||
-         state.trades<0 || state.losers<0 || state.losers>state.trades ||
-         state.gross_losses<0 || state.budget<0 ||
-         MathAbs(state.start_balance-info.start_balance)>MONEY_TOL ||
-         MathAbs(state.budget-ModelBudget(state.start_balance,(FTMOPhase)state.phase))>MONEY_TOL)
-         why="Daily state / history mismatch";
-      else if(state.phase!=g_profile.phase || state.planned!=g_profile.planned)
-         why="Phase / trade plan locked today";
-      // Reclassify losses from verified history using the current EUR threshold.
-      // Older versions stored every negative trade as a loss; that count
-      // may legitimately decrease. Never reset the monetary budget.
-      else if(info.trades<state.trades ||
-              info.gross_losses+MONEY_TOL<state.gross_losses)
-         why="History changed / recorded losses decreased";
-      else
-      {
-         changed=(info.trades!=state.trades || info.losers!=state.losers ||
-                  info.gross_losses>state.gross_losses);
-         state.trades=info.trades; state.losers=info.losers;
-         state.gross_losses=MathMax(state.gross_losses,info.gross_losses);
-         ok=true;
-      }
-   }
-   else why="Daily state corrupt";
-   if(ok && changed && !WriteState(h,state)) { why="Daily state write failed"; ok=false; }
-   FileClose(h);
-   return ok;
-}
-
-// Volume sizing is direction-neutral: evaluate both buys and sells,
-// using the entry-to-stop distance and an adverse slippage allowance.
-struct RiskMarket
-{
-   double bid,ask,tick_size,point,min_volume,max_volume,step;
-   double margin_free,cost_per_lot,stop_distance;
-   double loss_per_price_unit,margin_per_lot;
-   int volume_digits;
-};
+// Native indicator-compatible CFD risk and margin estimates. Trading
+// calculation APIs OrderCalcProfit/OrderCalcMargin are not available here.
 int VolumeDigits(const double step)
 {
-   for(int d=0;d<=8;d++)
-      if(MathAbs(step-NormalizeDouble(step,d))<1e-10) return d;
+   for(int d=0;d<=8;d++) if(MathAbs(step-NormalizeDouble(step,d))<1e-10) return d;
    return 8;
 }
-// Conservative direct FX conversion of a positive cost to the account currency.
-// First use Market Watch (including hidden conversion symbols), then the
-// full symbol list. No assumed exchange rate or hardcoded tick value.
 bool CostConversion(const string currency,const datetime now,double &rate)
 {
    rate=0.0;
@@ -560,46 +458,32 @@ bool CostConversion(const string currency,const datetime now,double &rate)
    if(currency=="") return false;
    for(int pass=0;pass<2;pass++)
    {
-      bool selected=(pass==0);
-      int count=SymbolsTotal(selected);
+      bool selected=(pass==0); int count=SymbolsTotal(selected);
       for(int i=0;i<count;i++)
       {
          string symbol=SymbolName(i,selected);
-         if(symbol=="") continue;
-         string base=SymbolInfoString(symbol,SYMBOL_CURRENCY_BASE);
-         string quote=SymbolInfoString(symbol,SYMBOL_CURRENCY_PROFIT);
-         bool direct=(base==currency && quote==g_currency);
-         bool inverse=(base==g_currency && quote==currency);
+         string base=SymbolInfoString(symbol,SYMBOL_CURRENCY_BASE),quote=SymbolInfoString(symbol,SYMBOL_CURRENCY_PROFIT);
+         bool direct=(base==currency && quote==g_currency),inverse=(base==g_currency && quote==currency);
          if(!direct && !inverse) continue;
          long mode;
          if(!SymbolInfoInteger(symbol,SYMBOL_TRADE_CALC_MODE,mode) ||
-            (mode!=SYMBOL_CALC_MODE_FOREX && mode!=SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE))
-            continue;
+            (mode!=SYMBOL_CALC_MODE_FOREX && mode!=SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE)) continue;
          if(!selected && !SymbolSelect(symbol,true)) continue;
          MqlTick tick;
-         if(!SymbolInfoTick(symbol,tick) || !ValidNumber(tick.bid) ||
-            !ValidNumber(tick.ask) || tick.bid<=0 || tick.ask<tick.bid ||
-            tick.time<=0 || now-tick.time>60 || tick.time-now>5) continue;
+         if(!SymbolInfoTick(symbol,tick) || !ValidNumber(tick.bid) || !ValidNumber(tick.ask) ||
+            tick.bid<=0 || tick.ask<tick.bid || tick.time<=0 || now-tick.time>60 || tick.time-now>5) continue;
          rate=MathMax(rate,direct ? tick.ask : 1.0/tick.bid);
       }
       if(rate>0 && ValidNumber(rate)) return true;
    }
    return false;
 }
-
-// Native indicator-compatible CFD calculations. MetaQuotes documents
-// separate margin formulas for CFD, CFDLEVERAGE and CFDINDEX.
-// Unsupported calculation modes or missing specifications fail closed.
-// References:
-// https://www.mql5.com/en/book/automation/symbols/symbols_margin
-// https://www.mql5.com/en/book/automation/experts/experts_ordercalcprofit
 bool ReadContractRisk(const datetime now,RiskMarket &m,string &why)
 {
    long mode,leverage=AccountInfoInteger(ACCOUNT_LEVERAGE);
    double contract,initial,maintenance,tick_loss,tick_profit;
    if(!SymbolInfoInteger(RISK_SYMBOL,SYMBOL_TRADE_CALC_MODE,mode) ||
-      (mode!=SYMBOL_CALC_MODE_CFD && mode!=SYMBOL_CALC_MODE_CFDLEVERAGE &&
-       mode!=SYMBOL_CALC_MODE_CFDINDEX))
+      (mode!=SYMBOL_CALC_MODE_CFD && mode!=SYMBOL_CALC_MODE_CFDLEVERAGE && mode!=SYMBOL_CALC_MODE_CFDINDEX))
       { why="Unsupported DAX contract mode"; return false; }
    if(!SymbolInfoDouble(RISK_SYMBOL,SYMBOL_TRADE_CONTRACT_SIZE,contract) ||
       !SymbolInfoDouble(RISK_SYMBOL,SYMBOL_MARGIN_INITIAL,initial) ||
@@ -614,22 +498,14 @@ bool ReadContractRisk(const datetime now,RiskMarket &m,string &why)
    if(!CostConversion(SymbolInfoString(RISK_SYMBOL,SYMBOL_CURRENCY_PROFIT),now,profit_fx) ||
       !CostConversion(SymbolInfoString(RISK_SYMBOL,SYMBOL_CURRENCY_MARGIN),now,margin_fx))
       { why="Currency conversion unavailable"; return false; }
-   // CFD P/L = price distance * contract size * volume, then convert.
-   // Also cross-check broker tick values; use the larger estimate.
-   double contract_loss=contract*profit_fx;
    double reported_loss=MathMax(tick_loss,tick_profit)/m.tick_size;
-   m.loss_per_price_unit=MathMax(contract_loss,reported_loss);
-   // Check both initial and maintenance rates for both directions.
+   m.loss_per_price_unit=MathMax(contract*profit_fx,reported_loss);
    double bi,bm,si,sm;
    if(!SymbolInfoMarginRate(RISK_SYMBOL,ORDER_TYPE_BUY,bi,bm) ||
       !SymbolInfoMarginRate(RISK_SYMBOL,ORDER_TYPE_SELL,si,sm) ||
       !ValidNumber(bi) || !ValidNumber(bm) || !ValidNumber(si) || !ValidNumber(sm) ||
-      bi<=0 || si<=0 || bm<0 || sm<0)
-      { why="Margin rates unavailable"; return false; }
+      bi<=0 || si<=0 || bm<0 || sm<0) { why="Margin rates unavailable"; return false; }
    double rate=MathMax(MathMax(bi,si),MathMax(bm,sm));
-   // Use the higher current quote. For CFDINDEX the documented tick-price
-   // factor is included. Broker tick values may already be converted;
-   // retaining the larger converted estimate intentionally errs high.
    double base=contract*m.ask;
    if(mode==SYMBOL_CALC_MODE_CFDLEVERAGE)
    {
@@ -637,32 +513,25 @@ bool ReadContractRisk(const datetime now,RiskMarket &m,string &why)
       base/=(double)leverage;
    }
    else if(mode==SYMBOL_CALC_MODE_CFDINDEX)
-      base*=MathMax(contract,reported_loss);
-   // A nonzero fixed initial margin overrides the price formula.
-   // Preserve the larger requirement if maintenance is higher.
+      base*=MathMax(contract,reported_loss); // preserve v1.10 conservative estimate
    if(initial>0) base=MathMax(initial,maintenance);
    else base=MathMax(base,maintenance);
-   m.margin_per_lot=base*rate*margin_fx;
-   // A 5% margin cushion covers modest price/conversion changes; dynamic
-   // broker margin tiers cannot be guaranteed by an indicator.
-   m.margin_per_lot*=1.05;
+   m.margin_per_lot=base*rate*margin_fx*1.05;
    if(!ValidNumber(m.loss_per_price_unit) || m.loss_per_price_unit<=0 ||
       !ValidNumber(m.margin_per_lot) || m.margin_per_lot<=0)
       { why="Invalid loss / margin estimate"; return false; }
    return true;
 }
-
 bool ReadMarket(const datetime now,const double observed_cost,RiskMarket &m,string &why)
 {
-   MqlTick tick;
-   if(!SymbolInfoTick(RISK_SYMBOL,tick) || !ValidNumber(tick.bid) || !ValidNumber(tick.ask) || tick.bid<=0 || tick.ask<tick.bid ||
-      tick.time<=0 || now-tick.time>15 || tick.time-now>5)
+   ZeroMemory(m); MqlTick tick;
+   if(!SymbolInfoTick(RISK_SYMBOL,tick) || !ValidNumber(tick.bid) || !ValidNumber(tick.ask) ||
+      tick.bid<=0 || tick.ask<tick.bid || tick.time<=0 || now-tick.time>15 || tick.time-now>5)
       { why="No fresh DAX quote"; return false; }
    long mode,orders,stops;
    if(!SymbolInfoInteger(RISK_SYMBOL,SYMBOL_TRADE_MODE,mode) || mode!=SYMBOL_TRADE_MODE_FULL ||
-      !SymbolInfoInteger(RISK_SYMBOL,SYMBOL_ORDER_MODE,orders) ||
-      (orders & SYMBOL_ORDER_MARKET)==0 || (orders & SYMBOL_ORDER_SL)==0 ||
-      !SymbolInfoInteger(RISK_SYMBOL,SYMBOL_TRADE_STOPS_LEVEL,stops) || stops<0)
+      !SymbolInfoInteger(RISK_SYMBOL,SYMBOL_ORDER_MODE,orders) || (orders & SYMBOL_ORDER_MARKET)==0 ||
+      (orders & SYMBOL_ORDER_SL)==0 || !SymbolInfoInteger(RISK_SYMBOL,SYMBOL_TRADE_STOPS_LEVEL,stops) || stops<0)
       { why="DAX trade / stop unavailable"; return false; }
    double limit;
    if(!SymbolInfoDouble(RISK_SYMBOL,SYMBOL_TRADE_TICK_SIZE,m.tick_size) ||
@@ -672,100 +541,217 @@ bool ReadMarket(const datetime now,const double observed_cost,RiskMarket &m,stri
       !SymbolInfoDouble(RISK_SYMBOL,SYMBOL_VOLUME_STEP,m.step) ||
       !SymbolInfoDouble(RISK_SYMBOL,SYMBOL_VOLUME_LIMIT,limit))
       { why="Contract specifications unavailable"; return false; }
-   if(m.tick_size<=0 || m.point<=0 || m.min_volume<=0 || m.max_volume<m.min_volume ||
-      m.step<=0 || limit<0 || !ValidNumber(m.tick_size) || !ValidNumber(m.point) || !ValidNumber(m.step) ||
-      !ValidNumber(m.min_volume) || !ValidNumber(m.max_volume) || !ValidNumber(limit))
+   if(!ValidNumber(m.tick_size) || !ValidNumber(m.point) || !ValidNumber(m.step) ||
+      !ValidNumber(m.min_volume) || !ValidNumber(m.max_volume) || !ValidNumber(limit) ||
+      m.tick_size<=0 || m.point<=0 || m.min_volume<=0 || m.max_volume<m.min_volume || m.step<=0 || limit<0)
       { why="Invalid contract specifications"; return false; }
    if(limit>0) m.max_volume=MathMin(m.max_volume,limit);
-   if(MathAbs(m.min_volume/m.step-MathRound(m.min_volume/m.step))>1e-7 ||
-      m.max_volume/m.step>1e9)
+   if(MathAbs(m.min_volume/m.step-MathRound(m.min_volume/m.step))>1e-7 || m.max_volume/m.step>1e9)
       { why="Unsupported broker volume grid"; return false; }
-   m.bid=tick.bid; m.ask=tick.ask;
-   m.stop_distance=(double)stops*m.point;
+   m.bid=tick.bid; m.ask=tick.ask; m.stop_distance=(double)stops*m.point;
    m.margin_free=AccountInfoDouble(ACCOUNT_MARGIN_FREE);
    m.cost_per_lot=MathMax(g_profile.fees_per_lot,observed_cost);
-   m.volume_digits=(int)MathMax(2,VolumeDigits(m.step));
-   return ValidNumber(m.margin_free) && ValidNumber(m.cost_per_lot) &&
-          ReadContractRisk(now,m,why);
+   m.volume_digits=(int)MathMax(1,VolumeDigits(m.step));
+   return ValidNumber(m.margin_free) && ValidNumber(m.cost_per_lot) && ReadContractRisk(now,m,why);
 }
-
-// Return -1 on failed broker calculation, 0 if over budget, 1 if feasible.
+// Returns 1 if reference order fits, 0 if unsafe, -1 if invalid calculation.
 int Fits(const RiskMarket &m,const double sl,const double volume,const double allowance)
 {
-   // SL means the distance from the executable entry price, as in
-   // Nueva Calculadora. Do not add the spread a second time.
+   if(!ValidNumber(volume) || !ValidNumber(allowance)) return -1;
+   if(volume<m.min_volume-1e-9 || volume>m.max_volume+1e-9 || allowance<=0 || m.margin_free<=0 ||
+      MathAbs(volume/m.step-MathRound(volume/m.step))>1e-7) return 0;
    double buy_stop=MathFloor((m.ask-sl)/m.tick_size+1e-8)*m.tick_size;
    double sell_stop=MathCeil((m.bid+sl)/m.tick_size-1e-8)*m.tick_size;
    if(buy_stop<=0 || sell_stop<=m.bid) return -1;
-   // A buy stop triggers at Bid and a sell stop at Ask. Validate both
-   // actual stop levels against the current opposite quote.
-   if(buy_stop>=m.bid || sell_stop<=m.ask ||
-      m.bid-buy_stop+1e-8<m.stop_distance ||
-      sell_stop-m.ask+1e-8<m.stop_distance) return 0;
-   // Keep the separately configured slippage reserve and fee allowance.
+   if(buy_stop>=m.bid || sell_stop<=m.ask || m.bid-buy_stop+1e-8<m.stop_distance || sell_stop-m.ask+1e-8<m.stop_distance) return 0;
    double buy_exit=MathFloor((buy_stop-g_profile.slippage)/m.tick_size+1e-8)*m.tick_size;
    double sell_exit=MathCeil((sell_stop+g_profile.slippage)/m.tick_size-1e-8)*m.tick_size;
    if(buy_exit<=0 || !ValidNumber(buy_exit) || !ValidNumber(sell_exit)) return -1;
-   double buy_loss=(m.ask-buy_exit)*m.loss_per_price_unit;
-   double sell_loss=(sell_exit-m.bid)*m.loss_per_price_unit;
-   double risk=volume*(MathMax(buy_loss,sell_loss)+m.cost_per_lot);
+   double risk=volume*(MathMax(m.ask-buy_exit,sell_exit-m.bid)*m.loss_per_price_unit+m.cost_per_lot);
    double margin=volume*m.margin_per_lot;
-   if(!ValidNumber(risk) || !ValidNumber(margin) || risk<=0 || margin<=0)
-      return -1;
-   // Require enough free margin for the order AND its estimated loss.
+   if(!ValidNumber(risk) || !ValidNumber(margin) || risk<=0 || margin<=0) return -1;
    return (risk<=allowance && margin+risk<=m.margin_free) ? 1 : 0;
 }
-
-bool MaxVolume(const RiskMarket &m,const double sl,const double allowance,double &volume)
+// Downward 0.1-lot sheet rounding, then downward broker-grid rounding.
+// A coarser broker grid is authoritative; never round up to minimum lots.
+double RoundLots(const RiskMarket &m,const double raw)
 {
-   volume=0.0;
-   if(sl<m.stop_distance || m.max_volume<m.min_volume || allowance<=0 || m.margin_free<=0)
-      return true;
-   long lo=(long)MathRound(m.min_volume/m.step);
-   long hi=(long)MathFloor(m.max_volume/m.step+1e-9);
-   long best=0;
+   if(!ValidNumber(raw) || raw<=0) return 0;
+   double cap=MathMin(raw,m.max_volume);
+   if(m.step<0.1-1e-10) cap=MathFloor(cap*10.0+1e-8)/10.0;
+   double v=NormalizeDouble(MathFloor(cap/m.step+1e-8)*m.step,m.volume_digits);
+   if(v>raw+1e-9 || v>m.max_volume+1e-9 || v<m.min_volume-1e-9) return 0;
+   return v;
+}
+// Only invoked when the morning plan does not yet exist.
+bool CalculateFixedLots(const RiskMarket &m,const double allowance,double &m1,double &m5,string &why)
+{
+   m1=0; m5=0;
+   if(allowance<=0) return true;
+   // First match the sheet formula, then apply broker stops, margin and grid.
+   double cost=(M1_SL+g_profile.slippage)*m.loss_per_price_unit+m.cost_per_lot;
+   if(!ValidNumber(cost) || cost<=0) { why="Risk estimate failed"; return false; }
+   double sheet_cap=MathFloor(allowance/cost*10.0+1e-8)/10.0;
+   double cap=RoundLots(m,sheet_cap);
+   if(cap<=0) { why="Reference volume below broker minimum"; return false; }
+   long lo=(long)MathRound(m.min_volume/m.step),hi=(long)MathFloor(cap/m.step+1e-8),best=0;
    while(lo<=hi)
    {
-      long mid=lo+(hi-lo)/2;
-      double v=NormalizeDouble((double)mid*m.step,m.volume_digits);
-      if(v>m.max_volume+1e-10) { hi=mid-1; continue; }
-      int result=Fits(m,sl,v,allowance);
-      if(result<0) return false;
-      if(result==1) { best=mid; lo=mid+1; }
-      else hi=mid-1;
+      long mid=lo+(hi-lo)/2; double v=NormalizeDouble(mid*m.step,m.volume_digits);
+      int result=Fits(m,M1_SL,v,allowance);
+      if(result<0) { why="Risk / margin estimate failed"; return false; }
+      if(result==1) { best=mid; lo=mid+1; } else hi=mid-1;
    }
-   if(best>0)
-   {
-      volume=NormalizeDouble((double)best*m.step,m.volume_digits);
-      // Match the sheet's downward 0.10-lot rounding where the broker
-      // permits finer steps. Always round down again to the broker grid.
-      if(InpMatchSheetVolumeRounding && m.step<0.10-1e-10)
-      {
-         double sheet_cap=MathFloor(volume*10.0+1e-8)/10.0;
-         long capped=(long)MathFloor(sheet_cap/m.step+1e-8);
-         if(capped<(long)MathRound(m.min_volume/m.step))
-            { volume=0.0; return true; }
-         volume=NormalizeDouble((double)MathMin(best,capped)*m.step,m.volume_digits);
-         if(volume<m.min_volume-1e-10) { volume=0.0; return true; }
-      }
-      // Recheck exact rounded candidate. Never round up to min lot.
-      int final_check=Fits(m,sl,volume,allowance);
-      if(final_check<0) return false;
-      if(final_check==0 || volume<m.min_volume-1e-10) volume=0;
-   }
+   if(best<=0) { why="No feasible M1 volume at current quote"; return false; }
+   m1=RoundLots(m,best*m.step);
+   m5=RoundLots(m,m1/2.0);
+   if(m1<=0 || m5<=0) { why="M1 / M5 volume below broker minimum"; return false; }
+   int f1=Fits(m,M1_SL,m1,allowance),f5=Fits(m,M5_SL,m5,allowance);
+   if(f1!=1 || f5!=1) { why="M1 / M5 reference risk or margin unavailable"; return false; }
    return true;
 }
 
-// Four chart labels only, no panel or custom indicator name label.
-string LabelName(const int row) { return PREFIX+"SL_"+IntegerToString(row+1); }
-string SLPrefix(const int row)
+// Fixed plan: read/write under exclusive common-file access, same account,
+// server and Prague date. Never replace a locked positive lot with a new one.
+bool ValidPlan(const DailyPlan &p,const int day,string &why)
 {
-   string s=DoubleToString(g_sl[row],2);
-   while(StringLen(s)>0 && StringSubstr(s,StringLen(s)-1)=="0")
-      s=StringSubstr(s,0,StringLen(s)-1);
-   if(StringLen(s)>0 && StringSubstr(s,StringLen(s)-1)==".")
-      s=StringSubstr(s,0,StringLen(s)-1);
-   return "SL "+s+" pts: ";
+   if(p.magic!=PLAN_MAGIC || p.day!=day || p.phase!=g_profile.phase || p.divisor!=g_profile.max_losses ||
+      p.threshold!=g_profile.threshold_eur || p.initial!=g_initial || p.reserve!=g_reserve ||
+      p.fees!=g_profile.fees_per_lot || p.slippage!=g_profile.slippage ||
+      !ValidNumber(p.start_balance) || p.start_balance<=0 || !ValidNumber(p.budget) || p.budget<0 ||
+      MathAbs(p.budget-ModelBudget(p.start_balance,(FTMOPhase)p.phase))>MONEY_TOL ||
+      !ValidNumber(p.gross_losses) || p.gross_losses<0 || p.trades<0 || p.losers<0 || p.losers>p.trades ||
+      (p.breached!=0 && p.breached!=1) || p.locked_at<=0 ||
+      !ValidNumber(p.point_value) || p.point_value<0 || !ValidNumber(p.estimated_cost) || p.estimated_cost<0 ||
+      !ValidNumber(p.volume_step) || p.volume_step<0 || !ValidNumber(p.lot_m1) || !ValidNumber(p.lot_m5) ||
+      p.lot_m1<0 || p.lot_m5<0 || p.lot_m5>p.lot_m1/2.0+1e-9 ||
+      (p.budget>0 && (p.point_value<=0 || p.volume_step<=0 || p.lot_m1<=0 || p.lot_m5<=0)) ||
+      (p.budget<=0 && (p.lot_m1!=0 || p.lot_m5!=0)))
+      { why="Daily plan / profile mismatch"; return false; }
+   if(p.budget>0 && (MathAbs(p.lot_m1/p.volume_step-MathRound(p.lot_m1/p.volume_step))>1e-7 ||
+                    MathAbs(p.lot_m5/p.volume_step-MathRound(p.lot_m5/p.volume_step))>1e-7))
+      { why="Daily plan volume grid mismatch"; return false; }
+   return true;
+}
+bool WritePlan(const int h,DailyPlan &p)
+{
+   if(!FileSeek(h,0,SEEK_SET) || FileWriteStruct(h,p)!=sizeof(p)) return false;
+   FileFlush(h); return FileSize(h)==sizeof(p);
+}
+bool ReadLockedPlan(const int day,DailyPlan &p,string &why)
+{
+   int h=FileOpen(PlanFile(day),FILE_READ|FILE_BIN|FILE_COMMON);
+   if(h==INVALID_HANDLE) { why="Daily plan unavailable"; return false; }
+   bool ok=(FileSize(h)==sizeof(p) && FileReadStruct(h,p)==sizeof(p));
+   FileClose(h);
+   if(!ok) { why="Daily plan corrupt"; return false; }
+   return ValidPlan(p,day,why);
+}
+// Check the v1.10 daily state before migration. Its loss COUNT used the old
+// rule; reconstruct the new count from the full day history, not that count.
+bool CheckLegacy(const int day,const DayInfo &info,string &why)
+{
+   string path=LegacyFile(day);
+   if(!FileIsExist(path,FILE_COMMON)) return true;
+   int h=FileOpen(path,FILE_READ|FILE_BIN|FILE_COMMON);
+   if(h==INVALID_HANDLE) { why="Legacy daily state unavailable"; return false; }
+   LegacyState old;
+   bool ok=(FileSize(h)==sizeof(old) && FileReadStruct(h,old)==sizeof(old)); FileClose(h);
+   if(!ok || old.magic!=LEGACY_MAGIC || old.day!=day || old.phase!=g_profile.phase ||
+      old.planned<1 || !ValidNumber(old.start_balance) || !ValidNumber(old.budget) ||
+      !ValidNumber(old.gross_losses) || old.gross_losses<0 || old.trades<0 || old.losers<0 || old.losers>old.trades ||
+      MathAbs(old.start_balance-info.start_balance)>MONEY_TOL ||
+      MathAbs(old.budget-ModelBudget(info.start_balance,(FTMOPhase)g_profile.phase))>MONEY_TOL ||
+      old.trades>info.trades || old.gross_losses>info.gross_losses+MONEY_TOL)
+      { why="Legacy state / history mismatch"; return false; }
+   return true;
+}
+// Returns a locked plan, creating it once from the verified midnight balance.
+// Existing files never get recalculated, even when FX, margin or P/L changes.
+bool LoadOrCreatePlan(const int day,const datetime now,const DayInfo &info,const double balance,
+                      const double equity,const int positions,const int orders,DailyPlan &p,string &why)
+{
+   string path=PlanFile(day);
+   // Precompute a new plan before opening a file; transient quote errors must
+   // not leave an empty file that looks like a corrupt locked plan.
+   DailyPlan candidate; ZeroMemory(candidate);
+   if(!FileIsExist(path,FILE_COMMON))
+   {
+      if(!CheckLegacy(day,info,why)) return false;
+      candidate.magic=PLAN_MAGIC; candidate.day=day; candidate.phase=g_profile.phase;
+      candidate.divisor=g_profile.max_losses; candidate.start_balance=info.start_balance;
+      candidate.budget=ModelBudget(info.start_balance,(FTMOPhase)g_profile.phase);
+      candidate.threshold=g_profile.threshold_eur; candidate.initial=g_initial; candidate.reserve=g_reserve;
+      candidate.fees=g_profile.fees_per_lot; candidate.slippage=g_profile.slippage;
+      candidate.locked_at=(long)now; candidate.trades=info.trades; candidate.losers=info.losers;
+      candidate.gross_losses=info.gross_losses;
+      if(candidate.budget>0)
+      {
+         RiskMarket m;
+         if(!ReadMarket(now,info.observed_cost_per_lot,m,why)) { if(why=="") why="Market unavailable"; return false; }
+         double allowance=MathFloor(candidate.budget/candidate.divisor);
+         // Reference plan at the start-of-day balance, not margin already
+         // consumed by an existing trade or pending order. Live margin is
+         // still checked separately for diagnostics; never place orders here.
+         if(positions>0 || orders>0) m.margin_free=info.start_balance;
+         if(!CalculateFixedLots(m,allowance,candidate.lot_m1,candidate.lot_m5,why)) return false;
+         candidate.point_value=m.loss_per_price_unit; candidate.estimated_cost=m.cost_per_lot;
+         candidate.volume_step=m.step;
+      }
+      double floor=SafetyFloor(candidate);
+      if(info.start_balance+info.lowest_realized_pnl<=floor || equity<=floor) candidate.breached=1;
+      if(!ValidPlan(candidate,day,why)) return false;
+   }
+   // Reject a snapshot if any trade/account change occurred while preparing it.
+   if(AccountKey()!=g_profile_identity || AccountInfoString(ACCOUNT_CURRENCY)!=g_currency ||
+      PositionsTotal()!=positions || OrdersTotal()!=orders || MathAbs(AccountInfoDouble(ACCOUNT_BALANCE)-balance)>MONEY_TOL ||
+      (positions==0 && MathAbs(AccountInfoDouble(ACCOUNT_EQUITY)-equity)>MONEY_TOL))
+      { why="Account changed; refreshing"; return false; }
+   int h=FileOpen(path,FILE_READ|FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(h==INVALID_HANDLE) { why="Daily state unavailable"; return false; }
+   bool ok=false,changed=false;
+   if(FileSize(h)==0 && candidate.magic==PLAN_MAGIC)
+   {
+      p=candidate; changed=true; ok=true;
+   }
+   else if(FileSize(h)==sizeof(p) && FileReadStruct(h,p)==sizeof(p))
+   {
+      if(!ValidPlan(p,day,why)) ok=false;
+      else if(MathAbs(p.start_balance-info.start_balance)>MONEY_TOL || info.trades<p.trades ||
+         info.gross_losses+MONEY_TOL<p.gross_losses || info.losers<p.losers)
+         why="Daily state / history mismatch";
+      else
+      {
+         changed=(p.trades!=info.trades || p.losers!=info.losers || info.gross_losses>p.gross_losses);
+         p.trades=info.trades; p.losers=info.losers; p.gross_losses=MathMax(p.gross_losses,info.gross_losses);
+         double floor=SafetyFloor(p);
+         if(p.breached==0 && (p.start_balance+info.lowest_realized_pnl<=floor || equity<=floor))
+            { p.breached=1; changed=true; }
+         ok=true;
+      }
+   }
+   else why="Daily state corrupt";
+   if(ok && changed && !WritePlan(h,p)) { why="Daily state write failed"; ok=false; }
+   FileClose(h); return ok;
+}
+// Persist a safety breach observed while a trade is open. Never clears a latch.
+bool MarkBreach(const int day,DailyPlan &p,string &why)
+{
+   int h=FileOpen(PlanFile(day),FILE_READ|FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(h==INVALID_HANDLE) { why="Safety state unavailable"; return false; }
+   bool ok=(FileSize(h)==sizeof(p) && FileReadStruct(h,p)==sizeof(p));
+   if(ok) ok=ValidPlan(p,day,why);
+   if(ok && p.breached==0) { p.breached=1; ok=WritePlan(h,p); }
+   FileClose(h); if(!ok && why=="") why="Safety state write failed";
+   return ok;
+}
+
+// Exactly two black labels. Safety diagnostics go to the Experts log,
+// never to a third chart label. No custom indicator title.
+string LabelName(const int row) { return PREFIX+"FIXED_"+IntegerToString(row); }
+void DeleteLabel(const string name)
+{
+   if(ObjectFind(0,name)>=0 && ObjectDelete(0,name)) g_dirty=true;
 }
 void SetLabel(const int row,const string text,const string tooltip)
 {
@@ -782,7 +768,6 @@ void SetLabel(const int row,const string text,const string tooltip)
       ObjectSetInteger(0,name,OBJPROP_CORNER,InpLabelPosition);
       ObjectSetInteger(0,name,OBJPROP_ANCHOR,anchor);
       ObjectSetInteger(0,name,OBJPROP_XDISTANCE,10);
-      ObjectSetInteger(0,name,OBJPROP_YDISTANCE,12+18*(bottom ? SL_ROWS-1-row : row));
       ObjectSetInteger(0,name,OBJPROP_FONTSIZE,10);
       ObjectSetString(0,name,OBJPROP_FONT,"Arial");
       ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
@@ -790,157 +775,195 @@ void SetLabel(const int row,const string text,const string tooltip)
       ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
       ObjectSetInteger(0,name,OBJPROP_BACK,false);
    }
-   long foreground=ChartGetInteger(0,CHART_COLOR_FOREGROUND);
-   if(ObjectGetInteger(0,name,OBJPROP_COLOR)!=foreground)
-      { ObjectSetInteger(0,name,OBJPROP_COLOR,foreground); g_dirty=true; }
+   int y=12+18*(bottom ? 1-row : row);
+   if(ObjectGetInteger(0,name,OBJPROP_YDISTANCE)!=y)
+      { ObjectSetInteger(0,name,OBJPROP_YDISTANCE,y); g_dirty=true; }
+   long desired=(long)clrBlack;
+   if(ObjectGetInteger(0,name,OBJPROP_COLOR)!=desired)
+      { ObjectSetInteger(0,name,OBJPROP_COLOR,desired); g_dirty=true; }
    if(ObjectGetString(0,name,OBJPROP_TEXT)!=text)
       { ObjectSetString(0,name,OBJPROP_TEXT,text); g_dirty=true; }
    if(ObjectGetString(0,name,OBJPROP_TOOLTIP)!=tooltip)
       { ObjectSetString(0,name,OBJPROP_TOOLTIP,tooltip); g_dirty=true; }
 }
-void RedrawIfChanged()
+void RedrawIfChanged() { if(g_dirty) { ChartRedraw(); g_dirty=false; } }
+void DisplayRows(const string m1,const string m5,const string status,const string tooltip)
 {
-   if(g_dirty) { ChartRedraw(); g_dirty=false; }
-}
-void ShowStatus(const string why,const bool warning,const string details="")
-{
-   string status=(warning ? "WARNING" : "NO TRADE");
-   for(int i=0;i<SL_ROWS;i++)
-      SetLabel(i,SLPrefix(i)+status+(i==0 ? " - "+why : ""),why+details);
-   if(g_last_status!=status+why)
+   bool has_status=(status!="");
+   SetLabel(0,"M1: "+m1,tooltip);
+   SetLabel(1,"M5: "+m5,tooltip);
+   DeleteLabel(LabelName(2));
+   if(g_last_status!=status)
    {
-      Print("FTMO Risk & Volume: ",status," - ",why);
-      g_last_status=status+why;
+      if(has_status) Print("FTMO Risk & Volume v1.13: ",status);
+      else Print("FTMO Risk & Volume v1.13: daily reference volumes available");
+      g_last_status=status;
    }
    RedrawIfChanged();
 }
-
+void ShowUnavailable(const string why)
+{
+   DisplayRows("--","--","WARNING: "+why,"No verified daily volume available. See Experts log.");
+}
+void ShowPlan(const DailyPlan &p,const double equity,const string status,const string extra="")
+{
+   int digits=(int)MathMax(1,VolumeDigits(p.volume_step>0 ? p.volume_step : 0.1));
+   string tooltip=StringFormat("FTMO %I64d | %s | %s | Fixed daily plan locked %s (server time)\n"
+      "Midnight balance: %.2f | Budget: %.0f | Reference risk: %.0f | Safety equity floor: %.2f\n"
+      "Equity now: %.2f | Room above safety floor: %.2f | M1: 20 pts | M5: half M1 (40 pts)\n"
+      "Locked value per DAX pt/lot: %.5f | Locked costs/lot: %.2f | Slippage allowance: %.2f pts\n"
+      "Last reconciled closed trades: %d | Rule B losses: %d/%d (> EUR %.2f) | Gross losses (audit): %.2f\n"
+      "Reference SL only: check actual SL, fees, margin and equity before every entry. No orders are blocked or closed by this indicator.",
+      g_profile.login,g_currency,EnumToString((FTMOPhase)p.phase),TimeToString((datetime)p.locked_at,TIME_DATE|TIME_SECONDS),
+      p.start_balance,p.budget,MathFloor(p.budget/p.divisor),SafetyFloor(p),equity,MathMax(0.0,equity-SafetyFloor(p)),
+      p.point_value,p.estimated_cost,p.slippage,p.trades,p.losers,p.divisor,p.threshold,p.gross_losses);
+   if(extra!="") tooltip+="\n"+extra;
+   DisplayRows(DoubleToString(p.lot_m1,digits)+" lots",DoubleToString(p.lot_m5,digits)+" lots",status,tooltip);
+}
+string HardSafetyStatus(const DailyPlan &p,const double balance,const double equity)
+{
+   if(p.budget<=0) return "NO NEW ENTRY: zero budget / target";
+   if(p.breached!=0 || equity<=SafetyFloor(p)) return "NO NEW ENTRY: daily equity limit";
+   if(p.losers>=p.divisor) return StringFormat("NO NEW ENTRY: %d/%d qualifying losses",p.losers,p.divisor);
+   if(TargetReached(balance)) return "NO NEW ENTRY: target reached";
+   return "";
+}
 void UpdateDisplay()
 {
    string why="";
-   if(_Symbol!=RISK_SYMBOL) { ShowStatus("Use GER40.cash chart",true); return; }
-   string server_name=AccountInfoString(ACCOUNT_SERVER);
-   StringToUpper(server_name);
-   if(StringFind(server_name,"FTMO")<0)
-      { ShowStatus("FTMO server required",true); return; }
+   if(_Symbol!=RISK_SYMBOL) { ShowUnavailable("Use GER40.cash chart"); return; }
+   string server_name=AccountInfoString(ACCOUNT_SERVER); StringToUpper(server_name);
+   if(StringFind(server_name,"FTMO")<0) { ShowUnavailable("FTMO server required"); return; }
    g_currency=AccountInfoString(ACCOUNT_CURRENCY);
    if((g_currency!="USD" && g_currency!="EUR") || AccountInfoInteger(ACCOUNT_LOGIN)<=0 ||
       MathAbs(AccountInfoDouble(ACCOUNT_CREDIT))>MONEY_TOL)
-      { ShowStatus("USD/EUR FTMO account required; no credit",true); return; }
+      { ShowUnavailable("USD/EUR FTMO account required; no credit"); return; }
    datetime now,start; int day;
-   if(!GetTradingDay(now,start,day,why)) { ShowStatus(why,true); return; }
+   if(!GetTradingDay(now,start,day,why)) { ShowUnavailable(why); return; }
    bool save_profile=false;
-   if(!ResolveProfile(day,save_profile,why)) { ShowStatus(why,true); return; }
-   // Sheet requires one open position at a time; block all pending orders too.
-   if(PositionsTotal()>0 || OrdersTotal()>0)
-      { ShowStatus("Position / pending order exists",false); return; }
-   double balance=AccountInfoDouble(ACCOUNT_BALANCE);
-   double equity=AccountInfoDouble(ACCOUNT_EQUITY);
-   if(!ValidNumber(balance) || !ValidNumber(equity) || balance<=0 ||
-      MathAbs(balance-equity)>MONEY_TOL)
-      { ShowStatus("Account equity not reconciled",true); return; }
-   DayInfo info;
-   string loss_report;
-   if(!ReadDayHistory(start,now,balance,info,why,loss_report)) { ShowStatus(why,true); return; }
-   if(AccountKey()!=g_profile_identity || AccountInfoString(ACCOUNT_CURRENCY)!=g_currency ||
-      PositionsTotal()>0 || OrdersTotal()>0 ||
-      MathAbs(AccountInfoDouble(ACCOUNT_BALANCE)-balance)>MONEY_TOL)
-      { ShowStatus("Account changed; refreshing",true); return; }
-   DailyState plan;
-   if(!LoadDailyPlan(day,info,plan,why)) { ShowStatus(why,true); return; }
-   if(save_profile && !SaveProfile(why)) { ShowStatus(why,true); return; }
-   string profile_report=StringFormat("Account %I64d | %s %.2f initial | %s | planned %d | max SLs %d | EUR threshold %.2f | reserve %.2f%%",
-      g_profile.login,g_currency,g_initial,EnumToString((FTMOPhase)g_profile.phase),g_profile.planned,
-      g_profile.max_losses,g_profile.threshold_eur,g_profile.reserve_pct);
-   if(g_profile_report!=profile_report)
+   if(!ResolveProfile(day,save_profile,why)) { ShowUnavailable(why); return; }
+   double balance=AccountInfoDouble(ACCOUNT_BALANCE),equity=AccountInfoDouble(ACCOUNT_EQUITY);
+   if(!ValidNumber(balance) || !ValidNumber(equity) || balance<=0)
+      { ShowUnavailable("Account values unavailable"); return; }
+   DailyPlan p;
+   const int positions=PositionsTotal(),orders=OrdersTotal();
+   const bool busy=(positions>0 || orders>0);
+   // A verified plan remains visible during an open trade or pending order.
+   // If first installed while busy, create the plan from reconciled history
+   // and the midnight balance, not the floating equity or remaining margin.
+   if(busy && ReadLockedPlan(day,p,why))
    {
-      Print("FTMO Risk & Volume v1.08: ",profile_report);
-      g_profile_report=profile_report;
+      if(AccountKey()!=g_profile_identity || AccountInfoString(ACCOUNT_CURRENCY)!=g_currency)
+         { ShowUnavailable("Account changed; refreshing"); return; }
+      if(equity<=SafetyFloor(p) && p.breached==0 && !MarkBreach(day,p,why))
+         { ShowPlan(p,equity,"WARNING: "+why); return; }
+      ShowPlan(p,equity,HardSafetyStatus(p,balance,equity),"Reference lots; counts updated on reconciliation.");
+      return;
    }
+   why="";
+   if(!busy && MathAbs(balance-equity)>MONEY_TOL)
+      { ShowUnavailable("Account equity not reconciled"); return; }
+   DayInfo info; string loss_report;
+   if(!ReadDayHistory(start,now,balance,info,why,loss_report))
    {
-      string details=StringFormat("\nFTMO day starts at %s (server time) | %d closed trades | %d qualifying SLs | gross losses %s %.2f",
-                                   TimeToString(start,TIME_DATE|TIME_SECONDS),plan.trades,plan.losers,g_currency,plan.gross_losses)+loss_report;
-      if(g_last_loss_report!=details)
-      {
-         Print("FTMO Risk & Volume v1.08: daily loss audit",details);
-         g_last_loss_report=details;
-      }
-      if(plan.losers>=g_profile.max_losses)
-      {
-         ShowStatus(StringFormat("Daily SL limit (%d/%d)",plan.losers,g_profile.max_losses),false,details);
-         return;
-      }
+      string read_why;
+      if(AccountKey()==g_profile_identity && AccountInfoString(ACCOUNT_CURRENCY)==g_currency && ReadLockedPlan(day,p,read_why))
+         ShowPlan(p,equity,"WARNING: "+why);
+      else ShowUnavailable(why);
+      return;
    }
-   // Planned entries divide the budget; they are not a hard trade-count cap.
-   // The separate SL limit and remaining monetary risk govern further trades.
-   double model_now=ModelBudget(balance,(FTMOPhase)g_profile.phase);
-   if(plan.budget<=0 || model_now<=0)
-      { ShowStatus("Risk cap zero / target reached",false); return; }
-   double remaining=MathMax(0.0,plan.budget-plan.gross_losses);
-   double per_trade=MathFloor(plan.budget/plan.planned);
-   // No profit replenishment or redistribution of unused entry allocations.
-   double allowance=MathMin(remaining,MathMin(per_trade,MathFloor(model_now/plan.planned)));
-   // Personal reserve above both official equity floors.
-   allowance=MathMin(allowance,equity-g_equity_floor-g_reserve);
-   allowance=MathMin(allowance,equity-(plan.start_balance-g_daily_limit)-g_reserve);
-   allowance=MathFloor(MathMax(0.0,allowance));
-   if(allowance<=0) { ShowStatus("Risk allowance exhausted",false); return; }
-   RiskMarket m;
-   if(!ReadMarket(now,info.observed_cost_per_lot,m,why))
-      { ShowStatus(why=="" ? "Invalid market data" : why,true); return; }
-   double lots[4];
-   for(int i=0;i<SL_ROWS;i++)
-      if(!MaxVolume(m,g_sl[i],allowance,lots[i]))
-         { ShowStatus("Risk / margin estimate failed",true); return; }
-   // Reject stale estimates if account changed during sizing.
    if(AccountKey()!=g_profile_identity || AccountInfoString(ACCOUNT_CURRENCY)!=g_currency ||
-      PositionsTotal()>0 || OrdersTotal()>0 ||
+      PositionsTotal()!=positions || OrdersTotal()!=orders ||
       MathAbs(AccountInfoDouble(ACCOUNT_BALANCE)-balance)>MONEY_TOL ||
-      MathAbs(AccountInfoDouble(ACCOUNT_EQUITY)-equity)>MONEY_TOL ||
-      AccountInfoDouble(ACCOUNT_MARGIN_FREE)+MONEY_TOL<m.margin_free)
-      { ShowStatus("Account changed; refreshing",true); return; }
-   string tooltip=profile_report+"\n"+StringFormat("Amounts in %s | Morning budget: %.0f | Gross losses: %.2f | Remaining: %.2f | Per entry: %.0f | Closed trades: %d (planned %d) | SLs: %d/%d (> EUR %.2f) | Value per DAX pt/lot: %.4f | Est. margin/lot: %.2f | Current balance: %.2f | Spread: %.2f pts | Extra slippage: %.2f pts | Fees/lot: %.2f",
-      g_currency,plan.budget,plan.gross_losses,remaining,allowance,plan.trades,plan.planned,plan.losers,g_profile.max_losses,g_profile.threshold_eur,m.loss_per_price_unit,m.margin_per_lot,balance,m.ask-m.bid,g_profile.slippage,m.cost_per_lot);
-   for(int i=0;i<SL_ROWS;i++)
-      SetLabel(i,SLPrefix(i)+(lots[i]>0 ? DoubleToString(lots[i],m.volume_digits)+" lots" : "NO TRADE"),tooltip);
-   g_last_status="";
-   RedrawIfChanged();
+      (!busy && MathAbs(AccountInfoDouble(ACCOUNT_EQUITY)-equity)>MONEY_TOL))
+      { ShowUnavailable("Account changed; refreshing"); return; }
+   if(save_profile && !SaveProfile(why)) { ShowUnavailable(why); return; }
+   if(!LoadOrCreatePlan(day,now,info,balance,equity,positions,orders,p,why))
+      { ShowUnavailable(why); return; }
+   string report=StringFormat("Account %I64d | %s %.2f initial | %s | fixed M1/M5 | %d qualifying losses | EUR threshold %.2f | reserve %.2f%%",
+      g_profile.login,g_currency,g_initial,EnumToString((FTMOPhase)g_profile.phase),g_profile.max_losses,g_profile.threshold_eur,g_profile.reserve_pct);
+   if(g_profile_report!=report) { Print("FTMO Risk & Volume v1.13: ",report); g_profile_report=report; }
+   string audit=StringFormat("\nDay starts %s (server time) | %d closed trades | %d rule B losses | day P/L %s %.2f | gross losses %.2f",
+      TimeToString(start,TIME_DATE|TIME_SECONDS),p.trades,p.losers,g_currency,info.realized_pnl,p.gross_losses)+loss_report;
+   if(g_last_loss_report!=audit) { Print("FTMO Risk & Volume v1.13: daily loss audit",audit); g_last_loss_report=audit; }
+   string status=HardSafetyStatus(p,balance,equity),extra="";
+   if(status=="" && !busy)
+   {
+      RiskMarket m;
+      if(!ReadMarket(now,info.observed_cost_per_lot,m,why)) status="WARNING: "+(why=="" ? "Invalid market data" : why);
+      else
+      {
+         double room=MathMax(0.0,equity-SafetyFloor(p));
+         int f1=Fits(m,M1_SL,p.lot_m1,room),f5=Fits(m,M5_SL,p.lot_m5,room);
+         if(f1<0 || f5<0) status="WARNING: current risk estimate failed";
+         else if(f1==0 && f5==0) status="NO NEW ENTRY: reference risk / margin";
+         else if(f1==0) status="M1 unsafe at reference SL";
+         else if(f5==0) status="M5 unsafe at reference SL";
+         extra=StringFormat("Current value/point/lot: %.5f | Current fees/lot: %.2f | Est. margin/lot: %.2f | Spread: %.2f pts",
+            m.loss_per_price_unit,m.cost_per_lot,m.margin_per_lot,m.ask-m.bid);
+      }
+   }
+   // Never show a plan from a different account or a stale flat-account sample.
+   if(AccountKey()!=g_profile_identity || AccountInfoString(ACCOUNT_CURRENCY)!=g_currency ||
+      PositionsTotal()!=positions || OrdersTotal()!=orders ||
+      MathAbs(AccountInfoDouble(ACCOUNT_BALANCE)-balance)>MONEY_TOL ||
+      (!busy && MathAbs(AccountInfoDouble(ACCOUNT_EQUITY)-equity)>MONEY_TOL))
+      { ShowUnavailable("Account changed; refreshing"); return; }
+   ShowPlan(p,equity,status,extra);
 }
 
+// Check changes on ticks and timer, but throttle expensive history scans.
+void RefreshDisplayIfNeeded()
+{
+   static bool sampled=false,last_connected=false;
+   static long last_login=0;
+   static string last_server="";
+   static int last_positions=-1,last_orders=-1;
+   static double last_balance=0,last_equity=0;
+   static ulong last_refresh=0,fast_until=0;
+   ulong now=GetTickCount64(); bool connected=(bool)TerminalInfoInteger(TERMINAL_CONNECTED);
+   long login=AccountInfoInteger(ACCOUNT_LOGIN); string server=AccountInfoString(ACCOUNT_SERVER);
+   int positions=PositionsTotal(),orders=OrdersTotal();
+   double balance=AccountInfoDouble(ACCOUNT_BALANCE),equity=AccountInfoDouble(ACCOUNT_EQUITY);
+   bool flat=(positions==0 && orders==0);
+   bool changed=(!sampled || connected!=last_connected || login!=last_login || server!=last_server ||
+      positions!=last_positions || orders!=last_orders || balance!=last_balance || (flat && equity!=last_equity));
+   if(changed) fast_until=now+5000;
+   sampled=true; last_connected=connected; last_login=login; last_server=server;
+   last_positions=positions; last_orders=orders; last_balance=balance; last_equity=equity;
+   ulong elapsed=now-last_refresh;
+   bool retry=(flat && connected && now<fast_until && StringFind(g_last_status,"WARNING")==0 && elapsed>=200);
+   const ulong refresh_interval=(flat ? (ulong)1000 : (ulong)250);
+   if(!changed && elapsed<refresh_interval && !retry) return;
+   last_refresh=now; UpdateDisplay();
+}
 int OnInit()
 {
-   g_sl[0]=InpStopLoss1; g_sl[1]=InpStopLoss2;
-   g_sl[2]=InpStopLoss3; g_sl[3]=InpStopLoss4;
-   for(int i=0;i<SL_ROWS;i++)
-      if(!ValidNumber(g_sl[i]) || g_sl[i]<=0 || MathAbs(g_sl[i]-NormalizeDouble(g_sl[i],2))>1e-8)
-         return INIT_PARAMETERS_INCORRECT;
    if(InpSettingsAccountLogin<0) return INIT_PARAMETERS_INCORRECT;
    g_profile_identity=""; g_profile_saved=false; g_profile_report="";
    if(!SetIndexBuffer(0,g_hidden,INDICATOR_DATA)) return INIT_FAILED;
    if(!PlotIndexSetInteger(0,PLOT_SHOW_DATA,false)) return INIT_FAILED;
-   // Use the default filename as short name to avoid duplicated names.
-   // Keep the version in the source properties and Experts log only.
-   if(!EventSetTimer(1)) return INIT_FAILED;
+   // Clean obsolete v1.10 labels; leave the standard filename as short name.
+   for(int i=1;i<=4;i++) DeleteLabel(PREFIX+"SL_"+IntegerToString(i));
+   for(int i=0;i<3;i++) DeleteLabel(LabelName(i));
+   if(!EventSetMillisecondTimer(100)) return INIT_FAILED;
    g_active=true;
-   Print("FTMO Risk & Volume v1.08 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
-   UpdateDisplay();
-   return INIT_SUCCEEDED;
+   Print("FTMO Risk & Volume v1.13 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
+   RefreshDisplayIfNeeded(); return INIT_SUCCEEDED;
 }
-// Required custom-indicator handler; all work is performed by the timer.
-int OnCalculate(const int rates_total,const int prev_calculated,
-                const int begin,const double &price[])
+int OnCalculate(const int rates_total,const int prev_calculated,const int begin,const double &price[])
 {
    if(prev_calculated==0) ArrayInitialize(g_hidden,EMPTY_VALUE);
    else if(rates_total>prev_calculated)
       for(int i=prev_calculated;i<rates_total;i++) g_hidden[i]=EMPTY_VALUE;
-   return rates_total;
+   if(g_active) RefreshDisplayIfNeeded(); return rates_total;
 }
-void OnTimer() { UpdateDisplay(); }
+void OnTimer() { if(g_active) RefreshDisplayIfNeeded(); }
 void OnDeinit(const int reason)
 {
    EventKillTimer();
    if(!g_active) return;
-   for(int i=0;i<SL_ROWS;i++) ObjectDelete(0,LabelName(i));
-   ChartRedraw();
+   for(int i=0;i<3;i++) ObjectDelete(0,LabelName(i));
+   ChartRedraw(); g_active=false;
 }
 //+--------------------------------------------------------------------------+
