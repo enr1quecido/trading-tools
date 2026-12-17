@@ -2,13 +2,13 @@
 //| FTMO Risk & Volume.mq5                                                   |
 //| Author: Enrique Briceno                                                  |
 //| Copyright (c) 2026 Enrique Briceno | License: MIT                        |
-//| v1.13: two black labels; allow initial daily plan during an open trade. |
+//| v1.14: show reference SL distances in both black chart labels.           |
 //| Native indicator; no orders, external libraries or automated protection. |
 //| UNCOMPILED / UNTESTED IN MT5: validate on demo before relying on.        |
 //+--------------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link "https://github.com/enr1quecido/trading-tools"
-#property version "1.13"
+#property version "1.14"
 #property indicator_chart_window
 #property indicator_buffers 1
 #property indicator_plots 1
@@ -787,16 +787,25 @@ void SetLabel(const int row,const string text,const string tooltip)
       { ObjectSetString(0,name,OBJPROP_TOOLTIP,tooltip); g_dirty=true; }
 }
 void RedrawIfChanged() { if(g_dirty) { ChartRedraw(); g_dirty=false; } }
+string FormatSL(const double sl)
+{
+   string s=DoubleToString(sl,2);
+   while(StringLen(s)>0 && StringSubstr(s,StringLen(s)-1)=="0")
+      s=StringSubstr(s,0,StringLen(s)-1);
+   if(StringLen(s)>0 && StringSubstr(s,StringLen(s)-1)==".")
+      s=StringSubstr(s,0,StringLen(s)-1);
+   return s;
+}
 void DisplayRows(const string m1,const string m5,const string status,const string tooltip)
 {
    bool has_status=(status!="");
-   SetLabel(0,"M1: "+m1,tooltip);
-   SetLabel(1,"M5: "+m5,tooltip);
+   SetLabel(0,"M1 (SL "+FormatSL(M1_SL)+"): "+m1,tooltip);
+   SetLabel(1,"M5 (SL "+FormatSL(M5_SL)+"): "+m5,tooltip);
    DeleteLabel(LabelName(2));
    if(g_last_status!=status)
    {
-      if(has_status) Print("FTMO Risk & Volume v1.13: ",status);
-      else Print("FTMO Risk & Volume v1.13: daily reference volumes available");
+      if(has_status) Print("FTMO Risk & Volume v1.14: ",status);
+      else Print("FTMO Risk & Volume v1.14: daily reference volumes available");
       g_last_status=status;
    }
    RedrawIfChanged();
@@ -882,10 +891,10 @@ void UpdateDisplay()
       { ShowUnavailable(why); return; }
    string report=StringFormat("Account %I64d | %s %.2f initial | %s | fixed M1/M5 | %d qualifying losses | EUR threshold %.2f | reserve %.2f%%",
       g_profile.login,g_currency,g_initial,EnumToString((FTMOPhase)g_profile.phase),g_profile.max_losses,g_profile.threshold_eur,g_profile.reserve_pct);
-   if(g_profile_report!=report) { Print("FTMO Risk & Volume v1.13: ",report); g_profile_report=report; }
+   if(g_profile_report!=report) { Print("FTMO Risk & Volume v1.14: ",report); g_profile_report=report; }
    string audit=StringFormat("\nDay starts %s (server time) | %d closed trades | %d rule B losses | day P/L %s %.2f | gross losses %.2f",
       TimeToString(start,TIME_DATE|TIME_SECONDS),p.trades,p.losers,g_currency,info.realized_pnl,p.gross_losses)+loss_report;
-   if(g_last_loss_report!=audit) { Print("FTMO Risk & Volume v1.13: daily loss audit",audit); g_last_loss_report=audit; }
+   if(g_last_loss_report!=audit) { Print("FTMO Risk & Volume v1.14: daily loss audit",audit); g_last_loss_report=audit; }
    string status=HardSafetyStatus(p,balance,equity),extra="";
    if(status=="" && !busy)
    {
@@ -948,7 +957,7 @@ int OnInit()
    for(int i=0;i<3;i++) DeleteLabel(LabelName(i));
    if(!EventSetMillisecondTimer(100)) return INIT_FAILED;
    g_active=true;
-   Print("FTMO Risk & Volume v1.13 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
+   Print("FTMO Risk & Volume v1.14 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
    RefreshDisplayIfNeeded(); return INIT_SUCCEEDED;
 }
 int OnCalculate(const int rates_total,const int prev_calculated,const int begin,const double &price[])
