@@ -2,20 +2,20 @@
 //| FTMO Risk & Volume.mq5                                                   |
 //| Author: Enrique Briceno                                                  |
 //| Copyright (c) 2026 Enrique Briceno | License: MIT                        |
-//| v1.14: show reference SL distances in both black chart labels.           |
+//| v1.15: experimental conservative dynamic risk for FTMO 2-Step.           |
 //| Native indicator; no orders, external libraries or automated protection. |
 //| UNCOMPILED / UNTESTED IN MT5: validate on demo before relying on.        |
 //+--------------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link "https://github.com/enr1quecido/trading-tools"
-#property version "1.14"
+#property version "1.15"
 #property indicator_chart_window
 #property indicator_buffers 1
 #property indicator_plots 1
 #property indicator_type1 DRAW_NONE
 #property indicator_label1 ""
 #property strict
-#property description "FTMO 2-Step fixed daily DAX volume (M1/M5), with log-only safety diagnostics. No trade execution."
+#property description "FTMO 2-Step conservative DAX sizing (M1/M5). Experimental; no trade execution."
 
 enum FTMOPhase { Challenge=0, Verification=1, Funded=2 };
 input ENUM_BASE_CORNER InpLabelPosition=CORNER_LEFT_LOWER; // Label position
@@ -25,13 +25,16 @@ input double InpInitialAccountSize=100000.0;      // Initial account size (accou
 input double InpSafetyReservePercent=0.50;        // Safety reserve (% of initial size)
 input FTMOPhase InpPhase=Challenge;               // FTMO phase
 input int InpMaxDailyStopLosses=4;                // Maximum qualifying losses / budget divisor
-input double InpStopLossThresholdEUR=100.0;       // Strict loss threshold (EUR)
+input double InpStopLossThresholdEUR=100.0;       // Minimum qualifying loss (EUR)
 input group "Trading cost allowance (account currency)"
 input double InpRoundTripCostsPerLot=0.0;          // Commission + fees per lot
 input double InpExtraSlippagePoints=0.0;          // Extra adverse execution distance (DAX pts)
 
 const string RISK_SYMBOL="GER40.cash", PREFIX="FTMO_RV_IND_";
 const double M1_SL=20.0, M5_SL=40.0, MONEY_TOL=0.011;
+// Personal experimental limits, scaled to initial account capital/currency.
+// On 100K: 125 per entry, 250 daily loss, 500 daily realized profit.
+const double PERSONAL_ENTRY_FRACTION=0.00125, PERSONAL_LOSS_FRACTION=0.0025, PERSONAL_PROFIT_FRACTION=0.005;
 const int PROFILE_MAGIC=26012108, LEGACY_MAGIC=26012101, PLAN_MAGIC=26012111;
 // Keep the exact v1.10 profile layout; existing account files remain readable.
 struct AccountProfile
@@ -83,7 +86,7 @@ struct DayTrade
 };
 struct DayInfo
 {
-   double start_balance,realized_pnl,gross_losses,lowest_realized_pnl,observed_cost_per_lot;
+   double start_balance,realized_pnl,gross_losses,lowest_realized_pnl,highest_realized_pnl,observed_cost_per_lot;
    int trades,losers;
 };
 struct RiskMarket
@@ -116,9 +119,15 @@ double ModelBudget(const double balance,const FTMOPhase phase)
    cap=MathMin(cap,MathMax(0.0015*g_initial,1.5*(target-balance)));
    return MathFloor(MathMax(0.0,cap));
 }
+double PersonalLossLimit() { return NormalizeDouble(g_initial*PERSONAL_LOSS_FRACTION,2); }
+double PersonalProfitTarget() { return NormalizeDouble(g_initial*PERSONAL_PROFIT_FRACTION,2); }
+double InitialEntryRisk(const DailyPlan &p)
+{
+   return MathMax(0.0,MathMin(MathFloor(p.budget/p.divisor),NormalizeDouble(g_initial*PERSONAL_ENTRY_FRACTION,2)));
+}
 double SafetyFloor(const DailyPlan &p)
 {
-   return MathMax(p.start_balance-p.budget,
+   return MathMax(p.start_balance-MathMin(p.budget,PersonalLossLimit()),
           MathMax(g_equity_floor+g_reserve,p.start_balance-g_daily_limit+g_reserve));
 }
 bool TargetReached(const double balance)
@@ -364,6 +373,7 @@ bool ReadDayHistory(const datetime from,const datetime now,const double balance,
    {
       DealRow d=rows[i]; running+=d.net;
       info.lowest_realized_pnl=MathMin(info.lowest_realized_pnl,NormalizeDouble(running,2));
+      info.highest_realized_pnl=MathMax(info.highest_realized_pnl,NormalizeDouble(running,2));
       int j=-1;
       for(int k=0;k<ArraySize(trades);k++) if(trades[k].position_id==d.position_id) { j=k; break; }
       if(j<0)
@@ -425,18 +435,12 @@ bool ReadDayHistory(const datetime from,const datetime now,const double balance,
       if(pnl>=0) continue;
       info.gross_losses-=pnl;
       datetime closed=(datetime)(trades[j].close_msc/1000);
-      if(trades[j].day_pnl_at_close>=0)
-      {
-         loss_report+=StringFormat("\nPosition %I64u | %s %.2f | day %.2f | not counted: day nonnegative",
-             trades[j].position_id,g_currency,pnl,trades[j].day_pnl_at_close);
-         continue;
-      }
       double eur_loss;
       if(!HistoricalLossEUR(-pnl,closed,eur_loss)) { why="EUR/USD history unavailable"; return false; }
-      bool qualifies=(eur_loss>g_profile.threshold_eur); if(qualifies) info.losers++;
+      bool qualifies=(eur_loss>=g_profile.threshold_eur); if(qualifies) info.losers++;
       loss_report+=StringFormat("\nPosition %I64u | closed %s | %s %.2f | day %.2f | EUR %.2f | %s",
           trades[j].position_id,TimeToString(closed,TIME_DATE|TIME_SECONDS),g_currency,pnl,
-          trades[j].day_pnl_at_close,eur_loss,(qualifies ? "SL (rule B)" : "Below/equal threshold"));
+          trades[j].day_pnl_at_close,eur_loss,(qualifies ? "SL (all day)" : "Below threshold"));
    }
    if(matched_open!=live_count || PositionsTotal()!=live_count)
       { why="Open position history mismatch / overnight position"; return false; }
@@ -583,7 +587,7 @@ double RoundLots(const RiskMarket &m,const double raw)
    if(v>raw+1e-9 || v>m.max_volume+1e-9 || v<m.min_volume-1e-9) return 0;
    return v;
 }
-// Only invoked when the morning plan does not yet exist.
+// Native reference-volume calculation, used for the locked plan and live caps.
 bool CalculateFixedLots(const RiskMarket &m,const double allowance,double &m1,double &m5,string &why)
 {
    m1=0; m5=0;
@@ -804,8 +808,8 @@ void DisplayRows(const string m1,const string m5,const string status,const strin
    DeleteLabel(LabelName(2));
    if(g_last_status!=status)
    {
-      if(has_status) Print("FTMO Risk & Volume v1.14: ",status);
-      else Print("FTMO Risk & Volume v1.14: daily reference volumes available");
+      if(has_status) Print("FTMO Risk & Volume v1.15: ",status);
+      else Print("FTMO Risk & Volume v1.15: conservative reference volumes available");
       g_last_status=status;
    }
    RedrawIfChanged();
@@ -814,27 +818,72 @@ void ShowUnavailable(const string why)
 {
    DisplayRows("--","--","WARNING: "+why,"No verified daily volume available. See Experts log.");
 }
-void ShowPlan(const DailyPlan &p,const double equity,const string status,const string extra="")
+// Conservative estimate of additional equity loss if open DAX positions
+// hit their stops. Pending orders and non-DAX / unprotected positions have
+// unverified risk; no extra entry volume is offered in those cases.
+// No unrealized gains are credited to the personal daily allowance.
+bool ProjectOpenStopEquity(const RiskMarket &m,const double equity,
+                           const int positions,const int orders,double &projected,string &why)
 {
-   int digits=(int)MathMax(1,VolumeDigits(p.volume_step>0 ? p.volume_step : 0.1));
-   string tooltip=StringFormat("FTMO %I64d | %s | %s | Fixed daily plan locked %s (server time)\n"
-      "Midnight balance: %.2f | Budget: %.0f | Reference risk: %.0f | Safety equity floor: %.2f\n"
-      "Equity now: %.2f | Room above safety floor: %.2f | M1: 20 pts | M5: half M1 (40 pts)\n"
-      "Locked value per DAX pt/lot: %.5f | Locked costs/lot: %.2f | Slippage allowance: %.2f pts\n"
-      "Last reconciled closed trades: %d | Rule B losses: %d/%d (> EUR %.2f) | Gross losses (audit): %.2f\n"
-      "Reference SL only: check actual SL, fees, margin and equity before every entry. No orders are blocked or closed by this indicator.",
-      g_profile.login,g_currency,EnumToString((FTMOPhase)p.phase),TimeToString((datetime)p.locked_at,TIME_DATE|TIME_SECONDS),
-      p.start_balance,p.budget,MathFloor(p.budget/p.divisor),SafetyFloor(p),equity,MathMax(0.0,equity-SafetyFloor(p)),
-      p.point_value,p.estimated_cost,p.slippage,p.trades,p.losers,p.divisor,p.threshold,p.gross_losses);
-   if(extra!="") tooltip+="\n"+extra;
-   DisplayRows(DoubleToString(p.lot_m1,digits)+" lots",DoubleToString(p.lot_m5,digits)+" lots",status,tooltip);
+   projected=equity;
+   if(orders>0) { why="Pending orders: additional risk unverified"; return false; }
+   for(int i=0;i<positions;i++)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0 || PositionGetString(POSITION_SYMBOL)!=RISK_SYMBOL)
+         { why="Open position risk unverified"; return false; }
+      long type; double vol,sl;
+      if(!PositionGetInteger(POSITION_TYPE,type) ||
+         !PositionGetDouble(POSITION_VOLUME,vol) ||
+         !PositionGetDouble(POSITION_SL,sl) ||
+         !ValidNumber(vol) || vol<=0 || !ValidNumber(sl) || sl<=0)
+         { why="Open position missing a verified stop"; return false; }
+      double exit=0,dist=0;
+      if(type==POSITION_TYPE_BUY && sl<m.bid)
+      {
+         exit=MathFloor((sl-g_profile.slippage)/m.tick_size+1e-8)*m.tick_size;
+         dist=m.bid-exit;
+      }
+      else if(type==POSITION_TYPE_SELL && sl>m.ask)
+      {
+         exit=MathCeil((sl+g_profile.slippage)/m.tick_size-1e-8)*m.tick_size;
+         dist=exit-m.ask;
+      }
+      else { why="Open position stop invalid or crossed"; return false; }
+      if(!ValidNumber(exit) || exit<=0 || !ValidNumber(dist) || dist<0)
+         { why="Open stop valuation failed"; return false; }
+      double reserve=vol*(dist*m.loss_per_price_unit+m.cost_per_lot);
+      if(!ValidNumber(reserve) || reserve<0) { why="Open stop valuation failed"; return false; }
+      projected-=reserve;
+   }
+   if(PositionsTotal()!=positions || OrdersTotal()!=orders || !ValidNumber(projected))
+      { why="Open exposure changed; refreshing"; return false; }
+   return true;
 }
-string HardSafetyStatus(const DailyPlan &p,const double balance,const double equity)
+void ShowDynamic(const DailyPlan &p,const DayInfo &info,const double equity,
+                 const double allowance,const double lot1,const double lot5,
+                 const int digits,const string status)
 {
-   if(p.budget<=0) return "NO NEW ENTRY: zero budget / target";
-   if(p.breached!=0 || equity<=SafetyFloor(p)) return "NO NEW ENTRY: daily equity limit";
-   if(p.losers>=p.divisor) return StringFormat("NO NEW ENTRY: %d/%d qualifying losses",p.losers,p.divisor);
-   if(TargetReached(balance)) return "NO NEW ENTRY: target reached";
+   string tooltip=StringFormat("FTMO %I64d | %s | %s | experimental conservative risk\n"
+      "Midnight balance: %.2f | Personal target: %.2f | Personal loss: %.2f\n"
+      "Realized today: %.2f | Realized peak: %.2f | Equity: %.2f | Safety floor: %.2f\n"
+      "Morning risk cap: %.2f | Next-entry risk: %.2f | Phase daily budget: %.2f\n"
+      "Closed trades: %d | Qualifying losses: %d/%d (>= EUR %.2f)\n"
+      "Reference SLs only. Check actual stop, available margin and costs. Indicator does not block or close trades.",
+      g_profile.login,g_currency,EnumToString((FTMOPhase)p.phase),p.start_balance,
+      PersonalProfitTarget(),PersonalLossLimit(),info.realized_pnl,info.highest_realized_pnl,
+      equity,SafetyFloor(p),InitialEntryRisk(p),allowance,p.budget,info.trades,info.losers,
+      p.divisor,p.threshold);
+   if(status!="") tooltip+="\n"+status;
+   DisplayRows(DoubleToString(lot1,digits)+" lots",DoubleToString(lot5,digits)+" lots",status,tooltip);
+}
+string HardSafetyStatus(const DailyPlan &p,const DayInfo &info,const double balance,const double equity)
+{
+   if(p.budget<=0) return "NO NEW ENTRY: zero budget / phase target";
+   if(p.breached!=0 || equity<=SafetyFloor(p)) return "NO NEW ENTRY: equity loss limit reached";
+   if(info.highest_realized_pnl>=PersonalProfitTarget()) return "NO NEW ENTRY: daily profit target reached";
+   if(info.losers>=p.divisor) return StringFormat("NO NEW ENTRY: %d/%d qualifying losses",info.losers,p.divisor);
+   if(TargetReached(balance)) return "NO NEW ENTRY: phase target reached";
    return "";
 }
 void UpdateDisplay()
@@ -854,71 +903,64 @@ void UpdateDisplay()
    double balance=AccountInfoDouble(ACCOUNT_BALANCE),equity=AccountInfoDouble(ACCOUNT_EQUITY);
    if(!ValidNumber(balance) || !ValidNumber(equity) || balance<=0)
       { ShowUnavailable("Account values unavailable"); return; }
-   DailyPlan p;
    const int positions=PositionsTotal(),orders=OrdersTotal();
-   const bool busy=(positions>0 || orders>0);
-   // A verified plan remains visible during an open trade or pending order.
-   // If first installed while busy, create the plan from reconciled history
-   // and the midnight balance, not the floating equity or remaining margin.
-   if(busy && ReadLockedPlan(day,p,why))
-   {
-      if(AccountKey()!=g_profile_identity || AccountInfoString(ACCOUNT_CURRENCY)!=g_currency)
-         { ShowUnavailable("Account changed; refreshing"); return; }
-      if(equity<=SafetyFloor(p) && p.breached==0 && !MarkBreach(day,p,why))
-         { ShowPlan(p,equity,"WARNING: "+why); return; }
-      ShowPlan(p,equity,HardSafetyStatus(p,balance,equity),"Reference lots; counts updated on reconciliation.");
-      return;
-   }
-   why="";
-   if(!busy && MathAbs(balance-equity)>MONEY_TOL)
+   if(positions==0 && MathAbs(balance-equity)>MONEY_TOL)
       { ShowUnavailable("Account equity not reconciled"); return; }
    DayInfo info; string loss_report;
    if(!ReadDayHistory(start,now,balance,info,why,loss_report))
-   {
-      string read_why;
-      if(AccountKey()==g_profile_identity && AccountInfoString(ACCOUNT_CURRENCY)==g_currency && ReadLockedPlan(day,p,read_why))
-         ShowPlan(p,equity,"WARNING: "+why);
-      else ShowUnavailable(why);
-      return;
-   }
+      { ShowUnavailable(why); return; } // Never offer stale positive lots.
    if(AccountKey()!=g_profile_identity || AccountInfoString(ACCOUNT_CURRENCY)!=g_currency ||
       PositionsTotal()!=positions || OrdersTotal()!=orders ||
-      MathAbs(AccountInfoDouble(ACCOUNT_BALANCE)-balance)>MONEY_TOL ||
-      (!busy && MathAbs(AccountInfoDouble(ACCOUNT_EQUITY)-equity)>MONEY_TOL))
+      MathAbs(AccountInfoDouble(ACCOUNT_BALANCE)-balance)>MONEY_TOL)
       { ShowUnavailable("Account changed; refreshing"); return; }
    if(save_profile && !SaveProfile(why)) { ShowUnavailable(why); return; }
+   DailyPlan p;
    if(!LoadOrCreatePlan(day,now,info,balance,equity,positions,orders,p,why))
       { ShowUnavailable(why); return; }
-   string report=StringFormat("Account %I64d | %s %.2f initial | %s | fixed M1/M5 | %d qualifying losses | EUR threshold %.2f | reserve %.2f%%",
-      g_profile.login,g_currency,g_initial,EnumToString((FTMOPhase)g_profile.phase),g_profile.max_losses,g_profile.threshold_eur,g_profile.reserve_pct);
-   if(g_profile_report!=report) { Print("FTMO Risk & Volume v1.14: ",report); g_profile_report=report; }
-   string audit=StringFormat("\nDay starts %s (server time) | %d closed trades | %d rule B losses | day P/L %s %.2f | gross losses %.2f",
-      TimeToString(start,TIME_DATE|TIME_SECONDS),p.trades,p.losers,g_currency,info.realized_pnl,p.gross_losses)+loss_report;
-   if(g_last_loss_report!=audit) { Print("FTMO Risk & Volume v1.14: daily loss audit",audit); g_last_loss_report=audit; }
-   string status=HardSafetyStatus(p,balance,equity),extra="";
-   if(status=="" && !busy)
+   string audit=StringFormat("Day %d | %d closed trades | %d qualifying losses | %s %.2f realized",
+      day,info.trades,info.losers,g_currency,info.realized_pnl)+loss_report;
+   if(g_last_loss_report!=audit)
+      { Print("FTMO Risk & Volume v1.15: ",audit); g_last_loss_report=audit; }
+   string status=HardSafetyStatus(p,info,balance,equity);
+   double allowance=0,lot1=0,lot5=0;
+   int digits=(int)MathMax(2,VolumeDigits(p.volume_step>0 ? p.volume_step : 0.1));
+   if(status=="")
    {
       RiskMarket m;
-      if(!ReadMarket(now,info.observed_cost_per_lot,m,why)) status="WARNING: "+(why=="" ? "Invalid market data" : why);
+      double projected=equity;
+      if(!ReadMarket(now,info.observed_cost_per_lot,m,why))
+         status="NO NEW ENTRY: "+(why=="" ? "Market data unavailable" : why);
+      else if(!ProjectOpenStopEquity(m,equity,positions,orders,projected,why))
+         status="NO NEW ENTRY: "+why;
       else
       {
-         double room=MathMax(0.0,equity-SafetyFloor(p));
-         int f1=Fits(m,M1_SL,p.lot_m1,room),f5=Fits(m,M5_SL,p.lot_m5,room);
-         if(f1<0 || f5<0) status="WARNING: current risk estimate failed";
-         else if(f1==0 && f5==0) status="NO NEW ENTRY: reference risk / margin";
-         else if(f1==0) status="M1 unsafe at reference SL";
-         else if(f5==0) status="M5 unsafe at reference SL";
-         extra=StringFormat("Current value/point/lot: %.5f | Current fees/lot: %.2f | Est. margin/lot: %.2f | Spread: %.2f pts",
-            m.loss_per_price_unit,m.cost_per_lot,m.margin_per_lot,m.ask-m.bid);
+         // The stricter of the personal floor, FTMO floors and phase
+         // budget applies. Cap by realized balance as well as stop equity.
+         double room=MathMax(0.0,MathMin(balance,projected)-SafetyFloor(p));
+         allowance=MathMin(InitialEntryRisk(p),room);
+         // Round DOWN to cents. Native lot calculation rounds DOWN again.
+         allowance=MathFloor(MathMax(0.0,allowance)*100.0)/100.0;
+         digits=(int)MathMax(2,m.volume_digits);
+         if(allowance<=0)
+            status="NO NEW ENTRY: no remaining risk";
+         else if(!CalculateFixedLots(m,allowance,lot1,lot5,why))
+            { lot1=0; lot5=0; status="NO NEW ENTRY: "+why; }
       }
    }
-   // Never show a plan from a different account or a stale flat-account sample.
+   // Recheck account snapshot before offering a positive volume.
+   double fresh_equity=AccountInfoDouble(ACCOUNT_EQUITY);
    if(AccountKey()!=g_profile_identity || AccountInfoString(ACCOUNT_CURRENCY)!=g_currency ||
       PositionsTotal()!=positions || OrdersTotal()!=orders ||
       MathAbs(AccountInfoDouble(ACCOUNT_BALANCE)-balance)>MONEY_TOL ||
-      (!busy && MathAbs(AccountInfoDouble(ACCOUNT_EQUITY)-equity)>MONEY_TOL))
+      !ValidNumber(fresh_equity))
       { ShowUnavailable("Account changed; refreshing"); return; }
-   ShowPlan(p,equity,status,extra);
+   if(fresh_equity<=SafetyFloor(p) && p.breached==0)
+   {
+      if(!MarkBreach(day,p,why)) { ShowUnavailable(why); return; }
+      status="NO NEW ENTRY: equity loss limit reached";
+   }
+   if(status!="") { lot1=0; lot5=0; allowance=0; }
+   ShowDynamic(p,info,fresh_equity,allowance,lot1,lot5,digits,status);
 }
 
 // Check changes on ticks and timer, but throttle expensive history scans.
@@ -942,7 +984,7 @@ void RefreshDisplayIfNeeded()
    last_positions=positions; last_orders=orders; last_balance=balance; last_equity=equity;
    ulong elapsed=now-last_refresh;
    bool retry=(flat && connected && now<fast_until && StringFind(g_last_status,"WARNING")==0 && elapsed>=200);
-   const ulong refresh_interval=(flat ? (ulong)1000 : (ulong)250);
+   const ulong refresh_interval=(ulong)1000;
    if(!changed && elapsed<refresh_interval && !retry) return;
    last_refresh=now; UpdateDisplay();
 }
@@ -957,7 +999,7 @@ int OnInit()
    for(int i=0;i<3;i++) DeleteLabel(LabelName(i));
    if(!EventSetMillisecondTimer(100)) return INIT_FAILED;
    g_active=true;
-   Print("FTMO Risk & Volume v1.14 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
+   Print("FTMO Risk & Volume v1.15 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
    RefreshDisplayIfNeeded(); return INIT_SUCCEEDED;
 }
 int OnCalculate(const int rates_total,const int prev_calculated,const int begin,const double &price[])
