@@ -2,13 +2,13 @@
 //| FTMO Risk & Volume.mq5                                                   |
 //| Author: Enrique Briceno                                                  |
 //| Copyright (c) 2026 Enrique Briceno | License: MIT                        |
-//| v1.17: Risk Management Plan v2.0; live balance, separate account caps.   |
+//| v1.20: M5 SL 20/30/40/50; display 10x MT5 lots as FTMO units.            |
 //| Native indicator; no orders, external libraries or automated protection. |
 //| UNCOMPILED / UNTESTED IN MT5: validate on demo before relying on.        |
 //+--------------------------------------------------------------------------+
 #property copyright "Copyright (c) 2026 Enrique Briceno"
 #property link "https://github.com/enr1quecido/trading-tools"
-#property version "1.17"
+#property version "1.20"
 #property indicator_chart_window
 #property indicator_buffers 1
 #property indicator_plots 1
@@ -25,13 +25,15 @@ input double InpInitialAccountSize=100000.0;      // Initial account size (accou
 input double InpSafetyReservePercent=0.50;        // Safety reserve (% of initial size)
 input FTMOPhase InpPhase=Challenge;               // FTMO phase
 input int InpMaxDailyStopLosses=4;                // Maximum daily losses (hard cap 4)
-input double InpStopLossThresholdEUR=0.0;         // Legacy preset field (ignored in v1.17)
+input double InpStopLossThresholdEUR=0.0;         // Legacy preset field (ignored since v1.17)
 input group "Trading cost allowance (account currency)"
 input double InpRoundTripCostsPerLot=0.0;          // Commission + fees per lot
 input double InpExtraSlippagePoints=0.0;          // Extra adverse execution distance (DAX pts)
 
 const string RISK_SYMBOL="GER40.cash", PREFIX="FTMO_RV_IND_";
-const double M1_SL=20.0, M5_SL=40.0, MONEY_TOL=0.011;
+const double SL20=20.0, SL30=30.0, SL40=40.0, SL50=50.0, MONEY_TOL=0.011;
+// User-confirmed display conversion only; never used for position sizing.
+const double FTMO_DISPLAY_MULTIPLIER=10.0;
 // Approved plan v2.0, in each account's deposit currency.
 const double LARGE_ENTRY=75.0, LARGE_LOSS=150.0, LARGE_PROFIT=300.0;
 const double SMALL_ENTRY=5.0, SMALL_LOSS=10.0, SMALL_PROFIT=20.0;
@@ -198,6 +200,7 @@ string AccountKey()
 string ProfileFile() { return AccountKey()+"_profile.bin"; }
 string LegacyFile(const int day) { return AccountKey()+"_"+IntegerToString(day)+".bin"; }
 string OldPlanFile(const int day) { return AccountKey()+"_"+IntegerToString(day)+"_fixed_v111.bin"; }
+// Keep the v1.17 state filename so upgrading cannot reset the safety latch.
 string PlanFile(const int day) { return AccountKey()+"_"+IntegerToString(day)+"_risk_v117.bin"; }
 int CurrencyCode() { return g_currency=="USD" ? 1 : (g_currency=="EUR" ? 2 : 0); }
 bool ValidProfile(const AccountProfile &p)
@@ -573,7 +576,7 @@ double RoundLots(const RiskMarket &m,const double raw)
    return v;
 }
 // Calculate each reference SL independently, matching the spreadsheet.
-// A zero for M5 must not erase a valid M1 result (or vice versa).
+// A zero for one distance must not erase valid lots for another.
 bool CalculateOneLot(const RiskMarket &m,const double allowance,const double sl,double &lot,string &why)
 {
    lot=0.0;
@@ -597,11 +600,13 @@ bool CalculateOneLot(const RiskMarket &m,const double allowance,const double sl,
    if(lot>0 && Fits(m,sl,lot,allowance)!=1) lot=0;
    return true;
 }
-bool CalculateFixedLots(const RiskMarket &m,const double allowance,double &m1,double &m5,string &why)
+bool CalculateFixedLots(const RiskMarket &m,const double allowance,double &lot20,double &lot30,double &lot40,double &lot50,string &why)
 {
-   m1=0; m5=0;
-   if(!CalculateOneLot(m,allowance,M1_SL,m1,why)) return false;
-   if(!CalculateOneLot(m,allowance,M5_SL,m5,why)) return false;
+   lot20=0; lot30=0; lot40=0; lot50=0;
+   if(!CalculateOneLot(m,allowance,SL20,lot20,why)) return false;
+   if(!CalculateOneLot(m,allowance,SL30,lot30,why)) return false;
+   if(!CalculateOneLot(m,allowance,SL40,lot40,why)) return false;
+   if(!CalculateOneLot(m,allowance,SL50,lot50,why)) return false;
    return true;
 }
 // v1.17 state contains only safety data, not locked lots. Old state is
@@ -725,8 +730,8 @@ bool MarkBreach(const int day,DailyPlan &p,string &why)
    return ok;
 }
 
-// Exactly two black labels. Safety diagnostics go to the Experts log,
-// never to a third chart label. No custom indicator title.
+// Exactly four black labels. Safety diagnostics go to the Experts log,
+// never to an additional chart label. No custom indicator title.
 string LabelName(const int row) { return PREFIX+"FIXED_"+IntegerToString(row); }
 void DeleteLabel(const string name)
 {
@@ -754,7 +759,7 @@ void SetLabel(const int row,const string text,const string tooltip)
       ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
       ObjectSetInteger(0,name,OBJPROP_BACK,false);
    }
-   int y=12+18*(bottom ? 1-row : row);
+   int y=12+18*(bottom ? 3-row : row);
    if(ObjectGetInteger(0,name,OBJPROP_YDISTANCE)!=y)
       { ObjectSetInteger(0,name,OBJPROP_YDISTANCE,y); g_dirty=true; }
    long desired=(long)clrBlack;
@@ -775,23 +780,24 @@ string FormatSL(const double sl)
       s=StringSubstr(s,0,StringLen(s)-1);
    return s;
 }
-void DisplayRows(const string m1,const string m5,const string status,const string tooltip)
+void DisplayRows(const string lot20,const string lot30,const string lot40,const string lot50,const string status,const string tooltip)
 {
    bool has_status=(status!="");
-   SetLabel(0,"M1 (SL "+FormatSL(M1_SL)+"): "+m1,tooltip);
-   SetLabel(1,"M5 (SL "+FormatSL(M5_SL)+"): "+m5,tooltip);
-   DeleteLabel(LabelName(2));
+   SetLabel(0,"M5 ("+FormatSL(SL20)+" SL): "+lot20,tooltip);
+   SetLabel(1,"M5 ("+FormatSL(SL30)+" SL): "+lot30,tooltip);
+   SetLabel(2,"M5 ("+FormatSL(SL40)+" SL): "+lot40,tooltip);
+   SetLabel(3,"M5 ("+FormatSL(SL50)+" SL): "+lot50,tooltip);
    if(g_last_status!=status)
    {
-      if(has_status) Print("FTMO Risk & Volume v1.17: ",status);
-      else Print("FTMO Risk & Volume v1.17: conservative reference volumes available");
+      if(has_status) Print("FTMO Risk & Volume v1.20: ",status);
+      else Print("FTMO Risk & Volume v1.20: conservative reference volumes available");
       g_last_status=status;
    }
    RedrawIfChanged();
 }
 void ShowUnavailable(const string why)
 {
-   DisplayRows("--","--","WARNING: "+why,"No verified current volume available. See Experts log.");
+   DisplayRows("--","--","--","--","WARNING: "+why,"No verified current volume available. See Experts log.");
 }
 // Conservative estimate of additional equity loss if open DAX positions
 // hit their stops. Pending orders and non-DAX / unprotected positions have
@@ -836,11 +842,17 @@ bool ProjectOpenStopEquity(const RiskMarket &m,const double equity,
       { why="Open exposure changed; refreshing"; return false; }
    return true;
 }
+// MT5 risk and volume stay in native lots. Only chart labels use FTMO units.
+string FormatDisplayVolume(const double lots,const int lot_digits)
+{
+   int display_digits=(int)MathMax(1,lot_digits-1);
+   return DoubleToString(lots*FTMO_DISPLAY_MULTIPLIER,display_digits)+" FTMO units";
+}
 void ShowDynamic(const DailyPlan &p,const DayInfo &info,const double balance,const double equity,
-                 const double allowance,const double lot1,const double lot5,
+                 const double allowance,const double lot20,const double lot30,const double lot40,const double lot50,
                  const int digits,const string status)
 {
-   string tooltip=StringFormat("FTMO %I64d | %s | %s | Risk Plan v2.0 (v1.17)\n"
+   string tooltip=StringFormat("FTMO %I64d | %s | %s | Risk Plan v2.0 (v1.20)\n"
       "Current balance: %.2f | Usable risk capital: %.2f | Reference cap: %.2f\n"
       "Midnight balance (safety only): %.2f | Personal target: %.2f | Personal loss: %.2f\n"
       "Realized today: %.2f | Realized peak: %.2f | Equity: %.2f | Safety floor: %.2f\n"
@@ -851,8 +863,14 @@ void ShowDynamic(const DailyPlan &p,const DayInfo &info,const double balance,con
       UsableRiskCapital(balance),CurrentEntryRisk(balance),p.start_balance,
       PersonalProfitTarget(),PersonalLossLimit(),info.realized_pnl,info.highest_realized_pnl,
       equity,SafetyFloor(p),allowance,info.trades,info.losers,p.divisor);
+   tooltip+="\nDisplay conversion: 10 FTMO units = 1 MT5 lot (user-defined).";
+   tooltip+="\nActual MT5 volumes (lots): 20 SL: "+DoubleToString(lot20,digits)+
+            " | 30 SL: "+DoubleToString(lot30,digits)+
+            " | 40 SL: "+DoubleToString(lot40,digits)+
+            " | 50 SL: "+DoubleToString(lot50,digits);
    if(status!="") tooltip+="\n"+status;
-   DisplayRows(DoubleToString(lot1,digits)+" lots",DoubleToString(lot5,digits)+" lots",status,tooltip);
+   DisplayRows(FormatDisplayVolume(lot20,digits),FormatDisplayVolume(lot30,digits),
+               FormatDisplayVolume(lot40,digits),FormatDisplayVolume(lot50,digits),status,tooltip);
 }
 string HardSafetyStatus(const DailyPlan &p,const DayInfo &info,const double balance,const double equity)
 {
@@ -896,9 +914,9 @@ void UpdateDisplay()
    string audit=StringFormat("Day %d | %d closed trades | %d qualifying losses | %s %.2f realized",
       day,info.trades,info.losers,g_currency,info.realized_pnl)+loss_report;
    if(g_last_loss_report!=audit)
-      { Print("FTMO Risk & Volume v1.17: ",audit); g_last_loss_report=audit; }
+      { Print("FTMO Risk & Volume v1.20: ",audit); g_last_loss_report=audit; }
    string status=HardSafetyStatus(p,info,balance,equity);
-   double allowance=0,lot1=0,lot5=0;
+   double allowance=0,lot20=0,lot30=0,lot40=0,lot50=0;
    int digits=2;
    if(status=="")
    {
@@ -919,9 +937,9 @@ void UpdateDisplay()
          digits=(int)MathMax(2,m.volume_digits);
          if(allowance<=0)
             status="NO NEW ENTRY: no remaining risk";
-         else if(!CalculateFixedLots(m,allowance,lot1,lot5,why))
-            { lot1=0; lot5=0; status="NO NEW ENTRY: "+why; }
-         else if(lot1<=0 && lot5<=0) status="NO NEW ENTRY: below minimum feasible volume";
+         else if(!CalculateFixedLots(m,allowance,lot20,lot30,lot40,lot50,why))
+            { lot20=0; lot30=0; lot40=0; lot50=0; status="NO NEW ENTRY: "+why; }
+         else if(lot20<=0 && lot30<=0 && lot40<=0 && lot50<=0) status="NO NEW ENTRY: below minimum feasible volume";
       }
    }
    // Recheck account snapshot before offering a positive volume.
@@ -938,9 +956,9 @@ void UpdateDisplay()
    }
    if(status=="" && fresh_equity+MONEY_TOL<equity)
       status="NO NEW ENTRY: equity changed during sizing; refreshing";
-   if(status!="") { lot1=0; lot5=0; allowance=0; }
+   if(status!="") { lot20=0; lot30=0; lot40=0; lot50=0; allowance=0; }
    else if(positions>0) status="REFERENCE ONLY: position open; no additional entry";
-   ShowDynamic(p,info,balance,fresh_equity,allowance,lot1,lot5,digits,status);
+   ShowDynamic(p,info,balance,fresh_equity,allowance,lot20,lot30,lot40,lot50,digits,status);
 }
 
 // Check changes on ticks and timer, but throttle expensive history scans.
@@ -976,10 +994,10 @@ int OnInit()
    if(!PlotIndexSetInteger(0,PLOT_SHOW_DATA,false)) return INIT_FAILED;
    // Clean obsolete v1.10 labels; leave the standard filename as short name.
    for(int i=1;i<=4;i++) DeleteLabel(PREFIX+"SL_"+IntegerToString(i));
-   for(int i=0;i<3;i++) DeleteLabel(LabelName(i));
+   for(int i=0;i<4;i++) DeleteLabel(LabelName(i));
    if(!EventSetMillisecondTimer(100)) return INIT_FAILED;
    g_active=true;
-   Print("FTMO Risk & Volume v1.17 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
+   Print("FTMO Risk & Volume v1.20 initialized. File: ",MQLInfoString(MQL_PROGRAM_NAME));
    RefreshDisplayIfNeeded(); return INIT_SUCCEEDED;
 }
 int OnCalculate(const int rates_total,const int prev_calculated,const int begin,const double &price[])
@@ -994,7 +1012,7 @@ void OnDeinit(const int reason)
 {
    EventKillTimer();
    if(!g_active) return;
-   for(int i=0;i<3;i++) ObjectDelete(0,LabelName(i));
+   for(int i=0;i<4;i++) ObjectDelete(0,LabelName(i));
    ChartRedraw(); g_active=false;
 }
 //+--------------------------------------------------------------------------+
